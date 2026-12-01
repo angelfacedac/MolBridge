@@ -3,6 +3,7 @@
 import csv
 import hashlib
 import json
+import math
 import random
 import subprocess
 from datetime import datetime
@@ -36,7 +37,19 @@ def batch_loss(scores, labels):
     return F.cross_entropy(scores, labels)
 
 
-def train_epoch(model, loader, optimizer, device):
+def learning_rate(epoch, *, peak_lr, epochs, warmup_epochs):
+    """轮号从 1 开始，沿用 C24 搜索时实际执行的预热和余弦时序。"""
+    if epoch <= warmup_epochs:
+        return peak_lr * epoch / warmup_epochs
+    # 预热结束后的第一轮仍用峰值，也允许只运行一轮的小规模检查。
+    decay_start = warmup_epochs + 1
+    if epoch == decay_start:
+        return peak_lr
+    angle = math.pi * (epoch - decay_start) / (epochs - decay_start)
+    return peak_lr * 0.5 * (1 + math.cos(angle))
+
+
+def train_epoch(model, loader, optimizer, device, *, clip_norm):
     model.train()
     total_loss = 0.0
     for drug1, drug2, labels in loader:
@@ -45,6 +58,7 @@ def train_epoch(model, loader, optimizer, device):
         scores = model(drug1, drug2)
         loss = batch_loss(scores, labels)
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), clip_norm, error_if_nonfinite=True)
         optimizer.step()
         total_loss += loss.item() * len(labels)
     return total_loss / len(loader.dataset)
@@ -115,14 +129,20 @@ def train_fold(config, dataset, fold, data_root, directory, device, cache):
     write_json(directory / "split_hashes.json", hashes)
     with (directory / "history.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["epoch", "train_loss", "val_loss", "val_accuracy", "val_macro_f1"])
+        writer.writerow(["epoch", "lr", "train_loss", "val_loss", "val_accuracy", "val_macro_f1"])
         for epoch in range(1, settings["epochs"] + 1):
-            loss = train_epoch(model, train_loader, optimizer, device)
+            lr = learning_rate(epoch, peak_lr=settings["lr"], epochs=settings["epochs"],
+                               warmup_epochs=settings["warmup_epochs"])
+            for group in optimizer.param_groups:
+                group["lr"] = lr
+            loss = train_epoch(model, train_loader, optimizer, device, clip_norm=settings["clip_norm"])
             metrics, _ = evaluate(model, valid_loader, device)
+            if not all(math.isfinite(value) for value in [loss, *metrics.values()]):
+                raise FloatingPointError("训练或验证指标出现非有限值。")
             score = metrics["macro_f1"]
-            writer.writerow([epoch, loss, metrics["loss"], metrics["accuracy"], score])
+            writer.writerow([epoch, lr, loss, metrics["loss"], metrics["accuracy"], score])
             stream.flush()
-            print(f"fold={fold} epoch={epoch} train_loss={loss:.4f} val_macro_f1={score:.4f}", flush=True)
+            print(f"fold={fold} epoch={epoch} lr={lr:.6g} train_loss={loss:.4f} val_macro_f1={score:.4f}", flush=True)
             if score > best_f1:
                 best_f1, best_epoch = score, epoch
                 saved = {
@@ -157,6 +177,11 @@ def train(config, dataset, folds, data_root, output_root, device):
     settings = config["training"]
     if settings["epochs"] < 1 or settings["batch_size"] < 1 or settings["patience"] < 0:
         raise ValueError("epochs 和 batch_size 必须为正数，patience 必须为非负数。")
+    if not 0 <= settings["warmup_epochs"] < settings["epochs"]:
+        raise ValueError("warmup_epochs 必须非负且小于 epochs。")
+    if (not all(math.isfinite(settings[key]) for key in ("lr", "weight_decay", "clip_norm"))
+            or settings["lr"] <= 0 or settings["weight_decay"] < 0 or settings["clip_norm"] <= 0):
+        raise ValueError("lr 和 clip_norm 必须为有限正数，weight_decay 必须为有限非负数。")
     output_root.mkdir(parents=True, exist_ok=True)
     prefix = f"{dataset}-{datetime.now():%Y%m%d-%H%M%S}-"
     directory = Path(mkdtemp(prefix=prefix, dir=output_root))

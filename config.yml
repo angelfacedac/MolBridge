@@ -19,9 +19,12 @@ model:
 training:
   seed: 42
   # 保留完整分子后，一个 batch 的显存取决于其中最长药对。
-  batch_size: 32
+  batch_size: 512
   num_workers: 0
-  lr: 0.0005
+  lr: 0.005
   weight_decay: 0.01
-  epochs: 500
-  patience: 50
+  clip_norm: 1.0
+  epochs: 200
+  # 前 5 轮预热，随后按完整 200 轮预算做余弦衰减。
+  warmup_epochs: 5
+  patience: 0  # 0 表示关闭早停，仍按验证 Macro-F1 保存最佳权重。

@@ -1,6 +1,7 @@
 """回归检查：验证集选模、测试权重和独立重评。"""
 
 import csv
+from copy import deepcopy
 import io
 import json
 import sys
@@ -14,7 +15,9 @@ import torch
 import yaml
 
 from main import main
-from method.train import train_epoch
+from method.data import collate_pairs, molecule_graph
+from method.model import MolBridge
+from method.train import learning_rate, train, train_epoch
 
 
 def read_rows(path):
@@ -24,7 +27,7 @@ def read_rows(path):
 
 class TrainingPipelineTest(unittest.TestCase):
     def test_best_checkpoint_and_independent_evaluation(self):
-        """两轮产生相反预测，验证集选中第一轮；所有测试划分都应使用它。"""
+        """三轮含同分与退步，早停关闭，选中首个最佳权重并独立重评。"""
         pairs = [("CO", "N", 0), ("C", "CC", 1), ("CN", "O", 0)]
         splits = {
             "train": pairs,
@@ -40,13 +43,16 @@ class TrainingPipelineTest(unittest.TestCase):
             "model": {"hidden_dim": 8, "classifier_dim": 8, "ffn_dim": 16,
                       "num_layers": 1, "num_heads": 2, "dropout": 0},
             "training": {"seed": 42, "batch_size": 2, "num_workers": 0, "lr": 0.001,
-                         "weight_decay": 0, "epochs": 2, "patience": 0},
+                         "weight_decay": 0, "clip_norm": 1.0, "epochs": 3, "warmup_epochs": 1, "patience": 0},
         }
-        epoch_classes = iter([0, 1])
+        epoch_classes = iter([0, 0, 1])
+        observed_learning_rates = []
 
-        def train_with_distinct_predictions(model, loader, optimizer, device):
-            loss = train_epoch(model, loader, optimizer, device)
-            # 仅固定这两轮的输出类别，真实的验证指标、选模、保存和重载全部照常执行。
+        def train_with_distinct_predictions(model, loader, optimizer, device, *, clip_norm):
+            observed_learning_rates.append(optimizer.param_groups[0]["lr"])
+            self.assertEqual(clip_norm, config["training"]["clip_norm"])
+            loss = train_epoch(model, loader, optimizer, device, clip_norm=clip_norm)
+            # 仅固定这三轮的输出类别，真实的验证指标、选模、保存和重载全部照常执行。
             head = model.classifier[-1]
             with torch.no_grad():
                 head.weight.zero_()
@@ -76,7 +82,11 @@ class TrainingPipelineTest(unittest.TestCase):
 
             output, = (root / "runs").glob("*/fold-0")
             history = read_rows(output / "history.csv")
-            self.assertEqual([float(row["val_macro_f1"]) for row in history], [1.0, 0.0])
+            self.assertEqual([float(row["val_macro_f1"]) for row in history], [1.0, 1.0, 0.0])
+            self.assertEqual(observed_learning_rates, [0.001, 0.001, 0.0])
+            self.assertEqual([float(row["lr"]) for row in history], observed_learning_rates)
+            manifest = json.loads((output.parent / "run.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["config"], config)
             self.assertEqual(json.loads((output / "metrics.json").read_text(encoding="utf-8"))["epoch"], 1)
             with patch.object(sys, "argv", [*command, "--evaluate", str(output / "best.pt")]), redirect_stdout(io.StringIO()):
                 main()
@@ -91,3 +101,91 @@ class TrainingPipelineTest(unittest.TestCase):
                     self.assertEqual(observed, splits[name])
                     self.assertEqual([int(row["prediction"]) for row in rows], [0] * len(observed))
                     self.assertEqual((replay / filename).read_bytes(), (output / filename).read_bytes())
+
+
+class TrainingStrategyTest(unittest.TestCase):
+    def test_default_config_matches_c24(self):
+        config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yml").read_text())
+        self.assertEqual(config["dataset"], "Deng")
+        self.assertEqual(config["datasets"]["Deng"]["folds"], [0, 1, 2, 3, 4])
+        self.assertEqual(config["training"], {
+            "seed": 42, "batch_size": 512, "num_workers": 0, "lr": 0.005,
+            "weight_decay": 0.01, "clip_norm": 1.0, "epochs": 200,
+            "warmup_epochs": 5, "patience": 0,
+        })
+        self.assertEqual(config["model"], {
+            "hidden_dim": 256, "classifier_dim": 256, "ffn_dim": 2048,
+            "num_layers": 3, "num_heads": 4, "dropout": 0.1,
+        })
+
+    def test_c24_learning_rate_and_short_runs(self):
+        rates = [learning_rate(epoch, peak_lr=0.005, epochs=200, warmup_epochs=5)
+                 for epoch in range(1, 201)]
+        for epoch, expected in {1: 0.001, 2: 0.002, 5: 0.005, 6: 0.005,
+                                103: 0.0025, 200: 0.0}.items():
+            with self.subTest(epoch=epoch):
+                self.assertAlmostEqual(rates[epoch - 1], expected, places=15)
+        self.assertTrue(all(a <= b for a, b in zip(rates[:5], rates[1:5])))
+        self.assertTrue(all(a > b for a, b in zip(rates[5:-1], rates[6:])))
+        self.assertEqual(learning_rate(1, peak_lr=0.005, epochs=1, warmup_epochs=0), 0.005)
+        self.assertEqual(learning_rate(2, peak_lr=0.005, epochs=2, warmup_epochs=0), 0.0)
+
+    def test_clipped_adamw_update_matches_reference(self):
+        """对照原 C24 的逐批更新，验证裁剪位置、AdamW 权重和尾批。"""
+        torch.manual_seed(42)
+        model = MolBridge(2, hidden_dim=8, classifier_dim=8, ffn_dim=16,
+                          num_layers=1, num_heads=2, dropout=0.1)
+        reference = deepcopy(model)
+        samples = [(molecule_graph("CO"), molecule_graph("N"), 0),
+                   (molecule_graph("C"), molecule_graph("CC"), 1),
+                   (molecule_graph("CN"), molecule_graph("O"), 0)]
+        loader = torch.utils.data.DataLoader(samples, batch_size=2, shuffle=True,
+                                             collate_fn=collate_pairs)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.005, weight_decay=0.01)
+        expected_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.005, weight_decay=0.01)
+        torch.manual_seed(17)
+        actual_loss = train_epoch(model, loader, optimizer, "cpu", clip_norm=0.05)
+        torch.manual_seed(17)
+        reference.train()
+        expected_loss, original_norms = 0.0, []
+        for first, second, labels in loader:
+            expected_optimizer.zero_grad(set_to_none=True)
+            loss = torch.nn.functional.cross_entropy(reference(first, second), labels)
+            loss.backward()
+            norm = torch.nn.utils.clip_grad_norm_(reference.parameters(), 0.05, error_if_nonfinite=True)
+            original_norms.append(norm.item())
+            expected_optimizer.step()
+            expected_loss += loss.item() * len(labels)
+        self.assertGreater(max(original_norms), 0.05)
+        self.assertAlmostEqual(actual_loss, expected_loss / len(samples), places=15)
+        for actual, expected in zip(model.parameters(), reference.parameters()):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_nonfinite_gradients_do_not_update_weights(self):
+        model = MolBridge(2, hidden_dim=8, classifier_dim=8, ffn_dim=16,
+                          num_layers=1, num_heads=2, dropout=0)
+        with torch.no_grad():
+            model.atom_encoder[0].weight.fill_(float("nan"))
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.005)
+        loader = torch.utils.data.DataLoader(
+            [(molecule_graph("CO"), molecule_graph("N"), 0)], collate_fn=collate_pairs)
+        with patch.object(optimizer, "step") as step:
+            with self.assertRaisesRegex(RuntimeError, "non-finite"):
+                train_epoch(model, loader, optimizer, "cpu", clip_norm=1.0)
+            step.assert_not_called()
+
+    def test_invalid_training_settings_fail_before_run_creation(self):
+        config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yml").read_text())
+        invalid_settings = [("epochs", 0), ("patience", -1), ("batch_size", 0),
+                            ("warmup_epochs", -1), ("warmup_epochs", 200),
+                            ("lr", 0), ("lr", float("nan")),
+                            ("weight_decay", -1), ("clip_norm", 0)]
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for key, value in invalid_settings:
+                with self.subTest(key=key, value=value):
+                    invalid = deepcopy(config)
+                    invalid["training"][key] = value
+                    with self.assertRaises(ValueError):
+                        train(invalid, "Deng", [0], root / "data", root / "runs", "cpu")
+                    self.assertFalse((root / "runs").exists())
