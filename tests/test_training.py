@@ -28,6 +28,12 @@ def read_rows(path):
 class TrainingPipelineTest(unittest.TestCase):
     def test_best_checkpoint_and_independent_evaluation(self):
         """三轮含同分与退步，早停关闭，选中首个最佳权重并独立重评。"""
+        self._check_checkpoint_evaluation(use_learned_graph=True)
+
+    def test_bond_only_checkpoint_and_independent_evaluation(self):
+        self._check_checkpoint_evaluation(use_learned_graph=False)
+
+    def _check_checkpoint_evaluation(self, *, use_learned_graph):
         pairs = [("CO", "N", 0), ("C", "CC", 1), ("CN", "O", 0)]
         splits = {
             "train": pairs,
@@ -41,7 +47,7 @@ class TrainingPipelineTest(unittest.TestCase):
             "data_root": "data", "output_root": "runs", "device": "cpu", "dataset": "tiny",
             "datasets": {"tiny": {"num_classes": 2, "folds": [0], "test_splits": test_splits}},
             "model": {"hidden_dim": 8, "classifier_dim": 8, "ffn_dim": 16,
-                      "num_layers": 1, "num_heads": 2, "dropout": 0},
+                      "num_layers": 1, "num_heads": 2, "dropout": 0, "use_learned_graph": use_learned_graph},
             "training": {"seed": 42, "batch_size": 2, "num_workers": 0, "lr": 0.001,
                          "weight_decay": 0, "clip_norm": 1.0, "epochs": 3, "warmup_epochs": 1, "patience": 0},
         }
@@ -81,6 +87,9 @@ class TrainingPipelineTest(unittest.TestCase):
                     main()
 
             output, = (root / "runs").glob("*/fold-0")
+            saved = torch.load(output / "best.pt", map_location="cpu", weights_only=True)
+            self.assertIs(saved["model_args"]["use_learned_graph"], use_learned_graph)
+            self.assertEqual("edge_qk.weight" in saved["weights"], use_learned_graph)
             history = read_rows(output / "history.csv")
             self.assertEqual([float(row["val_macro_f1"]) for row in history], [1.0, 1.0, 0.0])
             self.assertEqual(observed_learning_rates, [0.001, 0.001, 0.0])
@@ -124,7 +133,7 @@ class TrainingStrategyTest(unittest.TestCase):
         })
         self.assertEqual(config["model"], {
             "hidden_dim": 256, "classifier_dim": 256, "ffn_dim": 2048,
-            "num_layers": 3, "num_heads": 4, "dropout": 0.1,
+            "num_layers": 3, "num_heads": 4, "dropout": 0.1, "use_learned_graph": True,
         })
 
     def test_c24_learning_rate_and_short_runs(self):

@@ -15,6 +15,7 @@ model:
   num_layers: 3
   num_heads: 4
   dropout: 0.1
+  use_learned_graph: true  # 设为 false 运行 w/o Aᵣ，传播只用带自环的化学键图。
 
 training:
   seed: 42

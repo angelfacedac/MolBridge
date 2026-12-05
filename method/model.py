@@ -71,27 +71,32 @@ class MolBridge(nn.Module):
         num_heads: int = 4,
         dropout: float = 0.1,
         classifier_dim: int = 256,
+        use_learned_graph: bool = True,
     ):
         super().__init__()
         if num_classes < 1 or num_layers < 1:
             raise ValueError("类别数和图细化层数必须大于零")
         if hidden_dim < 1 or num_heads < 1 or hidden_dim % num_heads != 0:
             raise ValueError("隐藏维度和头数须为正整数，且隐藏维度须能被头数整除")
+        self.use_learned_graph = use_learned_graph
         self.atom_encoder = nn.Sequential(
             nn.Linear(atom_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.ReLU(),
             nn.Dropout(dropout),
         )
-        self.head_shape = (num_heads, hidden_dim // num_heads)
-        self.edge_qk = nn.Linear(hidden_dim, 2 * hidden_dim)
-        self.edge_dropout = nn.Dropout(dropout)
+        # 两种设置都沿用 C24 的初始化顺序，使后续共享层在相同种子下初值一致。
+        edge_qk = nn.Linear(hidden_dim, 2 * hidden_dim)
         # 原注意力对合并的 Q/K/V 权重做 Xavier 初始化，保留其中 Q、K 的取值范围。
         bound = math.sqrt(6 / (hidden_dim + 3 * hidden_dim))
-        nn.init.uniform_(self.edge_qk.weight, -bound, bound)
-        nn.init.zeros_(self.edge_qk.bias)
-        # 原模型用一个标量混合化学键图和学习图，各层共享同一张图。
-        self.graph_mix_logit = nn.Parameter(torch.tensor(0.0))
+        nn.init.uniform_(edge_qk.weight, -bound, bound)
+        nn.init.zeros_(edge_qk.bias)
+        if self.use_learned_graph:
+            self.head_shape = (num_heads, hidden_dim // num_heads)
+            self.edge_qk = edge_qk
+            self.edge_dropout = nn.Dropout(dropout)
+            # 各层共享同一张图，混合比例只用一个标量。
+            self.graph_mix_logit = nn.Parameter(torch.tensor(0.0))
         self.blocks = nn.ModuleList(
             GraphRefinementBlock(hidden_dim, ffn_dim, dropout) for _ in range(num_layers)
         )
@@ -104,7 +109,11 @@ class MolBridge(nn.Module):
         )
 
     def joint_adjacency(self, atoms: Tensor, bonds: Tensor, padding_mask: Tensor) -> Tensor:
-        """在药对的全部有效原子上学习连边，再与含自环的化学键图混合。"""
+        """构造供所有图细化层共用的邻接矩阵。"""
+        if not self.use_learned_graph:
+            return bonds
+
+        # 在药对的全部有效原子上学习连边，再与含自环的化学键图混合。
         # 保留原建图方式：打分器独立学习，原子编码器的梯度来自后续消息传递。
         query, key = self.edge_qk(atoms.detach()).chunk(2, dim=-1)
         # 每个头独立比较原子，形状为 [药对数, 头数, 原子数, 每头维度]。
