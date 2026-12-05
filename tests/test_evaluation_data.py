@@ -49,7 +49,11 @@ class EvaluationDataTests(unittest.TestCase):
     def test_default_uses_original_data_root(self):
         self.run_cli()
         output = next(self.fold.glob("eval-*/metrics.json"))
-        self.assertEqual(json.loads(output.read_text())["split_sha256"], self.hashes)
+        report = json.loads(output.read_text())
+        self.assertEqual(report["split_sha256"], self.hashes)
+        for scores in report["scores"].values():
+            self.assertIsNone(scores["macro_auroc"])
+            self.assertIsNone(scores["macro_aupr"])
 
     def test_changed_later_split_fails_before_writing_outputs(self):
         with (self.folder / "s2.csv").open("a") as stream:

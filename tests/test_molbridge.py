@@ -86,7 +86,7 @@ class MolBridgeTests(unittest.TestCase):
             torch.testing.assert_close(scores, self.model(alone[0]))
             padded_scores = self.model(mixed[0])
             torch.testing.assert_close(scores[0], padded_scores[0], rtol=1e-5, atol=1e-5)
-            _, predictions = evaluate(self.model, [alone], "cpu")
+            _, predictions, _ = evaluate(self.model, [alone], "cpu")
         self.assertEqual(predictions, scores.argmax(1).tolist())
 
     def test_compact_ffn_matches_dense_predictions_and_gradients(self):

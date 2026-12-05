@@ -2,7 +2,13 @@
 
 import csv
 
-from sklearn.metrics import accuracy_score, precision_recall_fscore_support
+import numpy as np
+from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    precision_recall_fscore_support,
+    roc_auc_score,
+)
 
 
 def classification_metrics(labels, predictions):
@@ -18,9 +24,24 @@ def classification_metrics(labels, predictions):
     }
 
 
-def write_predictions(path, records, predictions):
+def ranking_metrics(labels, probabilities):
+    """每个实际出现的类别做一对其余比较，再等权平均。"""
+    labels = np.asarray(labels)
+    classes = np.unique(labels)
+    if len(classes) < 2:
+        return {"macro_auroc": None, "macro_aupr": None}
+    targets = labels[:, None] == classes
+    scores = probabilities[:, classes]
+    return {
+        "macro_auroc": float(roc_auc_score(targets, scores, average="macro")),
+        "macro_aupr": float(average_precision_score(targets, scores, average="macro")),
+    }
+
+
+def write_predictions(path, records, predictions, probabilities):
     with path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["smile_1", "smile_2", "label", "prediction"])
-        for pair, prediction in zip(records, predictions, strict=True):
-            writer.writerow([*pair, prediction])
+        columns = [f"prob_{label}" for label in range(probabilities.shape[1])]
+        writer.writerow(["smile_1", "smile_2", "label", "prediction", *columns])
+        for pair, prediction, scores in zip(records, predictions, probabilities.tolist(), strict=True):
+            writer.writerow([*pair, prediction, *scores])

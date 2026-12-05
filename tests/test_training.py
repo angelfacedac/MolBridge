@@ -87,7 +87,8 @@ class TrainingPipelineTest(unittest.TestCase):
             self.assertEqual([float(row["lr"]) for row in history], observed_learning_rates)
             manifest = json.loads((output.parent / "run.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["config"], config)
-            self.assertEqual(json.loads((output / "metrics.json").read_text(encoding="utf-8"))["epoch"], 1)
+            report = json.loads((output / "metrics.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["epoch"], 1)
             self.assertTrue((root / "data" / "molecule_cache.pt").is_file())
             with patch("method.data.cache.molecule_graph", side_effect=AssertionError("重评应使用持久化缓存")):
                 with patch.object(sys, "argv", [*command, "--evaluate", str(output / "best.pt")]), redirect_stdout(io.StringIO()):
@@ -102,6 +103,12 @@ class TrainingPipelineTest(unittest.TestCase):
                     observed = [(row["smile_1"], row["smile_2"], int(row["label"])) for row in rows]
                     self.assertEqual(observed, splits[name])
                     self.assertEqual([int(row["prediction"]) for row in rows], [0] * len(observed))
+                    self.assertEqual(list(rows[0]), ["smile_1", "smile_2", "label", "prediction", "prob_0", "prob_1"])
+                    for row in rows:
+                        self.assertAlmostEqual(float(row["prob_0"]), 0.7310586, places=6)
+                        self.assertAlmostEqual(float(row["prob_1"]), 0.2689414, places=6)
+                    self.assertAlmostEqual(report["scores"][name]["macro_auroc"], 0.5)
+                    self.assertAlmostEqual(report["scores"][name]["macro_aupr"], 0.5)
                     self.assertEqual((replay / filename).read_bytes(), (output / filename).read_bytes())
 
 

@@ -8,6 +8,7 @@ import random
 import subprocess
 from datetime import datetime
 from pathlib import Path
+from statistics import mean
 from tempfile import mkdtemp
 
 import numpy as np
@@ -15,7 +16,7 @@ import torch
 import torch.nn.functional as F
 
 from .data import make_loader, prepare_molecule_cache, read_pairs
-from .metrics import classification_metrics, write_predictions
+from .metrics import classification_metrics, ranking_metrics, write_predictions
 from .model import MolBridge
 
 
@@ -65,9 +66,10 @@ def train_epoch(model, loader, optimizer, device, *, clip_norm):
 
 
 @torch.inference_mode()
-def evaluate(model, loader, device):
+def evaluate(model, loader, device, *, collect_probabilities=False):
     model.eval()
     predictions, labels = [], []
+    probability_batches = []
     total_loss = 0.0
     for pairs, target in loader:
         pairs, target = pairs.to(device), target.to(device)
@@ -76,9 +78,20 @@ def evaluate(model, loader, device):
         predicted = (scores[:, 0] > 0).long() if scores.shape[1] == 1 else scores.argmax(dim=1)
         predictions.extend(predicted.cpu().tolist())
         labels.extend(target.cpu().tolist())
+        if collect_probabilities:
+            if scores.shape[1] == 1:
+                positive = scores[:, 0].sigmoid()
+                probabilities = torch.stack((1 - positive, positive), dim=1)
+            else:
+                probabilities = scores.softmax(dim=1)
+            probability_batches.append(probabilities.cpu())
     metrics = classification_metrics(labels, predictions)
     metrics["loss"] = total_loss / len(labels)
-    return metrics, predictions
+    probabilities = None
+    if collect_probabilities:
+        probabilities = torch.cat(probability_batches).numpy()
+        metrics.update(ranking_metrics(labels, probabilities))
+    return metrics, predictions, probabilities
 
 
 def prepare_splits(data_root, folder, splits, num_classes):
@@ -108,8 +121,8 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
     results = {}
     for split, rows in records.items():
         loader = make_loader(rows, cache, saved)
-        results[split], predictions = evaluate(model, loader, device)
-        write_predictions(output_dir / f"{split}_predictions.csv", loader.dataset.records, predictions)
+        results[split], predictions, probabilities = evaluate(model, loader, device, collect_probabilities=True)
+        write_predictions(output_dir / f"{split}_predictions.csv", loader.dataset.records, predictions, probabilities)
     write_json(output_dir / "metrics.json", {"epoch": saved["epoch"], "scores": results, "split_sha256": hashes})
     print(f"评估目录 {output_dir}\n{results}", flush=True)
     return results
@@ -141,7 +154,7 @@ def train_fold(config, dataset, fold, data_root, directory, device):
             for group in optimizer.param_groups:
                 group["lr"] = lr
             loss = train_epoch(model, train_loader, optimizer, device, clip_norm=settings["clip_norm"])
-            metrics, _ = evaluate(model, valid_loader, device)
+            metrics, _, _ = evaluate(model, valid_loader, device)
             if not all(math.isfinite(value) for value in [loss, *metrics.values()]):
                 raise FloatingPointError("训练或验证指标出现非有限值。")
             score = metrics["macro_f1"]
@@ -198,9 +211,9 @@ def train(config, dataset, folds, data_root, output_root, device):
     results = {}
     for fold in folds:
         results[fold] = train_fold(config, dataset, fold, data_root, directory / f"fold-{fold}", device)
-    means = {
-        split: {metric: sum(row[split][metric] for row in results.values()) / len(results)
-                for metric in first_fold}
-        for split, first_fold in results[folds[0]].items()
-    }
+    means = {split: {} for split in results[folds[0]]}
+    for split, metrics in results[folds[0]].items():
+        for metric in metrics:
+            scores = [row[split][metric] for row in results.values() if row[split][metric] is not None]
+            means[split][metric] = mean(scores) if scores else None
     write_json(directory / "summary.json", {"folds": results, "mean": means})
