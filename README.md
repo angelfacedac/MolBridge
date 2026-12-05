@@ -15,7 +15,8 @@ MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 C
 | 75 维原子特征的字段与编码 | [features.py](method/data/features.py) |
 | 从 SMILES 构造单分子图 | [molecule.py](method/data/molecule.py) |
 | 按药对拼接原子与键坐标、记录药对边界 | [pair.py](method/data/pair.py) |
-| 读取药对 CSV、缓存分子、组装数据加载器 | [dataset.py](method/data/dataset.py) |
+| 读取药对 CSV、从缓存取图并组批 | [dataset.py](method/data/dataset.py) |
+| 加载分子缓存、构图并写回新分子 | [cache.py](method/data/cache.py) |
 | 将两种药组成联合图、传播消息并分类 | [model.py](method/model.py) |
 | 训练、选模与重评 | [train.py](method/train.py) |
 | 计算评价指标、保存逐药对预测 | [metrics.py](method/metrics.py) |
@@ -31,6 +32,8 @@ python main.py --dataset Deng --fold 0
 ```
 
 默认参数在 [config.yml](config.yml)。直接执行 `python main.py` 会训练配置指定的数据集和全部折。可用 `--config path/to/config.yml` 指定配置，配置中的数据及输出目录相对于该文件。按药对在批内动态补齐，显存主要受最长药对影响，可调整 `training.batch_size`。
+
+训练和重评在组建数据集前准备单分子缓存，默认保存在 `data/molecule_cache.pt`，自定义 `data_root` 时随数据目录移动。已有分子直接读取，新分子构图后合并写回。缓存只含分子输入，药对及标签仍从各划分的 CSV 读取。原子编码版本或 RDKit 版本改变时，会重建本次用到的分子。
 
 ```bash
 python main.py --dataset inductive --fold 0 --device cuda:0

@@ -88,8 +88,10 @@ class TrainingPipelineTest(unittest.TestCase):
             manifest = json.loads((output.parent / "run.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["config"], config)
             self.assertEqual(json.loads((output / "metrics.json").read_text(encoding="utf-8"))["epoch"], 1)
-            with patch.object(sys, "argv", [*command, "--evaluate", str(output / "best.pt")]), redirect_stdout(io.StringIO()):
-                main()
+            self.assertTrue((root / "data" / "molecule_cache.pt").is_file())
+            with patch("method.data.cache.molecule_graph", side_effect=AssertionError("重评应使用持久化缓存")):
+                with patch.object(sys, "argv", [*command, "--evaluate", str(output / "best.pt")]), redirect_stdout(io.StringIO()):
+                    main()
 
             replay, = output.glob("eval-*")
             self.assertEqual((replay / "metrics.json").read_bytes(), (output / "metrics.json").read_bytes())

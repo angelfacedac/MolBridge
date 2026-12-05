@@ -7,3 +7,6 @@ figs/
 logs/
 tmp/
 /runs/
+/data/molecule_cache.pt
+/data/molecule_cache.pt.lock
+/data/molecule_cache.pt.*.tmp

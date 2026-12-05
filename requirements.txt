@@ -3,3 +3,4 @@ rdkit
 scikit-learn
 PyYAML
 numpy
+filelock

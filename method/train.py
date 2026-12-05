@@ -14,7 +14,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .data import make_loader
+from .data import make_loader, prepare_molecule_cache, read_pairs
 from .metrics import classification_metrics, write_predictions
 from .model import MolBridge
 
@@ -81,7 +81,13 @@ def evaluate(model, loader, device):
     return metrics, predictions
 
 
-def evaluate_checkpoint(path, data_root, device, *, output_dir=None, cache=None):
+def prepare_splits(data_root, folder, splits, num_classes):
+    records = {split: read_pairs(folder / f"{split}.csv", num_classes) for split in splits}
+    smiles = (smiles for rows in records.values() for first, second, _ in rows for smiles in (first, second))
+    return records, prepare_molecule_cache(data_root, smiles)
+
+
+def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
     # 同一个入口用于训练结束时测试和日后重新评分，输出行序与原 CSV 对齐。
     saved = torch.load(path, map_location="cpu", weights_only=True)
     folder = data_root / saved["dataset"] / str(saved["fold"])
@@ -93,17 +99,15 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None, cache=None)
         for split, digest in hashes.items():
             if digest != expected.get(split):
                 raise ValueError(f"{folder / (split + '.csv')} 的 SHA-256 与 {hash_file} 记录不符。")
+    records, cache = prepare_splits(data_root, folder, saved["test_splits"], saved["model_args"]["num_classes"])
     model = MolBridge(**saved["model_args"])
     model.load_state_dict(saved["weights"])
     model.to(device)
     if output_dir is None:
         output_dir = Path(mkdtemp(prefix="eval-", dir=path.resolve().parent))
-    if cache is None:
-        cache = {}
     results = {}
-    for split in saved["test_splits"]:
-        data_path = folder / f"{split}.csv"
-        loader = make_loader(data_path, saved["model_args"]["num_classes"], cache, saved)
+    for split, rows in records.items():
+        loader = make_loader(rows, cache, saved)
         results[split], predictions = evaluate(model, loader, device)
         write_predictions(output_dir / f"{split}_predictions.csv", loader.dataset.records, predictions)
     write_json(output_dir / "metrics.json", {"epoch": saved["epoch"], "scores": results, "split_sha256": hashes})
@@ -111,7 +115,7 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None, cache=None)
     return results
 
 
-def train_fold(config, dataset, fold, data_root, directory, device, cache):
+def train_fold(config, dataset, fold, data_root, directory, device):
     spec = config["datasets"][dataset]
     settings = config["training"]
     model_args = {**config["model"], "num_classes": spec["num_classes"]}
@@ -119,8 +123,9 @@ def train_fold(config, dataset, fold, data_root, directory, device, cache):
     np.random.seed(settings["seed"])
     torch.manual_seed(settings["seed"])
     folder = data_root / dataset / str(fold)
-    train_loader = make_loader(folder / "train.csv", spec["num_classes"], cache, settings, shuffle=True)
-    valid_loader = make_loader(folder / "val.csv", spec["num_classes"], cache, settings)
+    records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"])
+    train_loader = make_loader(records["train"], cache, settings, shuffle=True)
+    valid_loader = make_loader(records["val"], cache, settings)
     model = MolBridge(**model_args).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings["lr"], weight_decay=settings["weight_decay"])
     best_f1, best_epoch = -1.0, 0
@@ -157,8 +162,8 @@ def train_fold(config, dataset, fold, data_root, directory, device, cache):
             if settings["patience"] and epoch - best_epoch >= settings["patience"]:
                 break
     # 释放训练模型和优化器占用的显存，再加载验证集选中的权重。
-    del model, optimizer
-    return evaluate_checkpoint(directory / "best.pt", data_root, device, output_dir=directory, cache=cache)
+    del model, optimizer, train_loader, valid_loader, cache
+    return evaluate_checkpoint(directory / "best.pt", data_root, device, output_dir=directory)
 
 
 def code_revision():
@@ -190,9 +195,9 @@ def train(config, dataset, folds, data_root, output_root, device):
         "config": config, "dataset": dataset, "folds": folds, "device": str(device),
         "data_root": str(data_root), "torch_version": str(torch.__version__), "code": code_revision(),
     })
-    results, cache = {}, {}
+    results = {}
     for fold in folds:
-        results[fold] = train_fold(config, dataset, fold, data_root, directory / f"fold-{fold}", device, cache)
+        results[fold] = train_fold(config, dataset, fold, data_root, directory / f"fold-{fold}", device)
     means = {
         split: {metric: sum(row[split][metric] for row in results.values()) / len(results)
                 for metric in first_fold}
