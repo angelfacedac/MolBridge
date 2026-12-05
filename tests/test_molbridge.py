@@ -5,7 +5,7 @@ from copy import deepcopy
 
 import torch
 
-from method.data import collate_pairs, molecule_graph
+from method.data import MoleculeBatch, collate_pairs, molecule_graph
 from method.model import MolBridge, assemble_pair
 from method.train import batch_loss, evaluate
 
@@ -20,12 +20,13 @@ class MolBridgeTests(unittest.TestCase):
     def test_chemical_bonds_and_full_molecule(self):
         """一个含 60 个原子的分子应完整保留，药物之间的化学键块应为零。"""
         long_pair = (molecule_graph("C" * 60), molecule_graph("O"), 0)
-        drug1, drug2, labels = collate_pairs([self.pair, long_pair])
-        features, bonds, padding = assemble_pair(drug1, drug2)
+        pairs, labels = collate_pairs([self.pair, long_pair])
+        features, bonds, padding, flat_atom = assemble_pair(pairs)
 
         self.assertEqual(features.shape, (2, 61, 75))
         self.assertEqual((~padding).sum(1).tolist(), [3, 61])
         self.assertEqual(labels.tolist(), [2, 0])
+        torch.testing.assert_close(flat_atom, (~padding).flatten().nonzero(as_tuple=True)[0])
         torch.testing.assert_close(bonds[0, :3, :3], torch.tensor(
             [[1., 1., 0.], [1., 1., 0.], [0., 0., 1.]]
         ))
@@ -36,16 +37,19 @@ class MolBridgeTests(unittest.TestCase):
     def test_drug_columns_and_pair_alignment(self):
         """左右最长分子来自不同行时，仍须按行配对并紧凑排列。"""
         small, large = molecule_graph("N"), molecule_graph("CCCO")
-        drug1, drug2, labels = collate_pairs([(small, large, 1), (large, small, 2)])
-        self.assertEqual(drug1.sizes, (1, 4))
-        self.assertEqual(drug2.sizes, (4, 1))
+        pairs, labels = collate_pairs([(small, large, 1), (large, small, 2)])
+        self.assertEqual(pairs.pair_ptr.tolist(), [0, 5, 10])
+        self.assertEqual(pairs.split, (1, 9))
         self.assertEqual(labels.tolist(), [1, 2])
-        features, bonds, padding = assemble_pair(drug1, drug2)
+        features, bonds, padding, _ = assemble_pair(pairs)
         self.assertEqual(features.shape, (2, 5, 75))
         self.assertFalse(padding.any())
         for i, (left, right) in enumerate([(small, large), (large, small)]):
             torch.testing.assert_close(features[i], torch.cat([left.features, right.features]))
             torch.testing.assert_close(bonds[i], torch.block_diag(left.bonds, right.bonds))
+        drug1 = MoleculeBatch.from_graphs([small, large])
+        drug2 = MoleculeBatch.from_graphs([large, small])
+        torch.testing.assert_close(self.model(pairs), self.model(drug1, drug2), rtol=0, atol=0)
         with self.assertRaisesRegex(ValueError, "数量"):
             self.model(small, drug2)
 
@@ -58,10 +62,13 @@ class MolBridgeTests(unittest.TestCase):
                    [(short, weighted, 0), (long, short, 1), (short, short, 2)]]
         for samples in batches:
             with self.subTest(batch_size=len(samples)):
-                first, second, _ = collate_pairs(samples)
-                features, bonds, padding = assemble_pair(first, second)
+                pairs, _ = collate_pairs(samples)
+                features, bonds, padding, _ = assemble_pair(pairs)
                 width = max(len(left.features) + len(right.features) for left, right, _ in samples)
                 self.assertEqual(features.shape[:2], (len(samples), width))
+                original = [graph for left, right, _ in samples for graph in (left, right)]
+                torch.testing.assert_close(pairs.features, torch.cat([graph.features for graph in original]))
+                self.assertEqual(pairs.bond_index.size(1), sum(graph.bonds.count_nonzero().item() for graph in original))
                 for index, (left, right, _) in enumerate(samples):
                     atoms = torch.cat([left.features, right.features])
                     adjacency = torch.block_diag(left.bonds, right.bonds)
@@ -79,8 +86,10 @@ class MolBridgeTests(unittest.TestCase):
         mixed = collate_pairs([self.pair, (molecule_graph("CCCO"), molecule_graph("CN"), 0)])
         with torch.inference_mode():
             scores = self.model(*self.pair[:2])
-            torch.testing.assert_close(scores, self.model(*alone[:2]))
-            padded_scores = self.model(*mixed[:2])
+            left, right, _ = self.pair
+            torch.testing.assert_close(scores, self.model(left.to_edges(), right.to_edges()))
+            torch.testing.assert_close(scores, self.model(alone[0]))
+            padded_scores = self.model(mixed[0])
             torch.testing.assert_close(scores[0], padded_scores[0], rtol=1e-5, atol=1e-5)
             _, predictions = evaluate(self.model, [alone], "cpu")
         self.assertEqual(predictions, scores.argmax(1).tolist())
@@ -89,7 +98,7 @@ class MolBridgeTests(unittest.TestCase):
         """长度不同的药对只把真实原子送入各层 FFN，输出和梯度对照原始计算。"""
         model = self.model.eval()
         reference = deepcopy(model)
-        first, second, labels = collate_pairs([
+        pairs, labels = collate_pairs([
             self.pair, (molecule_graph("CCCCO"), molecule_graph("CN"), 0),
             (molecule_graph("N"), molecule_graph("CCO"), 1),
         ])
@@ -100,10 +109,10 @@ class MolBridgeTests(unittest.TestCase):
 
         for block in model.blocks:
             self.addCleanup(block.ffn.register_forward_pre_hook(record_shape).remove)
-        actual = model(first, second)
+        actual = model(pairs)
         self.assertEqual(shapes, [(14, 8)] * len(model.blocks))
 
-        features, bonds, padding = assemble_pair(first, second)
+        features, bonds, padding, _ = assemble_pair(pairs)
         atoms = reference.atom_encoder(features)
         adjacency = reference.joint_adjacency(atoms, bonds, padding)
         multiscale = atoms
@@ -168,8 +177,8 @@ class MolBridgeTests(unittest.TestCase):
         """最后一个药对也参与训练，梯度能回到建图和原子编码。"""
         self.model.train()
         self.assertIsInstance(self.model.classifier[2], torch.nn.LayerNorm)
-        drug1, drug2, labels = collate_pairs([self.pair])
-        scores = self.model(drug1, drug2)
+        pairs, labels = collate_pairs([self.pair])
+        scores = self.model(pairs)
         self.assertEqual(scores.shape, (1, 3))
         batch_loss(scores, labels).backward()
         for weight in (

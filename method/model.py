@@ -5,39 +5,29 @@ import math
 import torch
 from torch import Tensor, nn
 
-from .data.molecule import ATOM_DIM, MoleculeBatch, MoleculeGraph
+from .data.molecule import ATOM_DIM, MoleculeBatch, MoleculeEdges, MoleculeGraph
+from .data.pair import DrugPairBatch
 
 
-def assemble_pair(drug1: MoleculeBatch, drug2: MoleculeBatch) -> tuple[Tensor, Tensor, Tensor]:
-    """在每个药对内部将两种药紧邻摆放，只在药对末尾补齐。"""
-    if len(drug1.sizes) != len(drug2.sizes):
-        raise ValueError("药对两侧的分子数量必须相同")
-    pair_sizes = [a + b for a, b in zip(drug1.sizes, drug2.sizes)]
-    batch_size, width = len(pair_sizes), max(pair_sizes)
-    features = drug1.features.new_zeros((batch_size, width, drug1.features.size(-1)))
-    bonds = drug1.bonds.new_zeros((batch_size, width, width))
+def assemble_pair(pairs: DrugPairBatch) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """从紧凑批次直接生成 C24 的稠密输入，并返回真实原子的扁平索引。"""
+    lengths = pairs.pair_ptr.diff()
+    batch_size, width = len(lengths), pairs.max_atoms
+    atom_count, atom_dim = pairs.features.shape
+    device = pairs.features.device
 
-    # 左侧分子从联合图的起点开始，可以整批复制。
-    first_width = drug1.features.size(1)
-    features[:, :first_width] = drug1.features
-    bonds[:, :first_width, :first_width] = drug1.bonds
+    # 从连续原子编号算出所属药对及在该药对中的位置。
+    pair_index = torch.arange(batch_size, device=device).repeat_interleave(lengths, output_size=atom_count)
+    local_atom = torch.arange(atom_count, device=device) - pairs.pair_ptr[pair_index]
+    flat_atom = pair_index * width + local_atom
+    features = pairs.features.new_zeros((batch_size * width, atom_dim))
+    features.index_copy_(0, flat_atom, pairs.features)
 
-    # 右侧分子在每个药对内偏移左侧的真实原子数，补位部分不写入。
-    left_sizes, right_sizes = torch.tensor((drug1.sizes, drug2.sizes), device=features.device)
-    right_positions = torch.arange(drug2.features.size(1), device=features.device)
-    valid_right = right_positions[None, :] < right_sizes[:, None]
-    pair_index, atom = valid_right.nonzero(as_tuple=True)
-    features[pair_index, left_sizes[pair_index] + atom] = drug2.features[pair_index, atom]
-
-    # 化学键的行和列使用相同偏移，跨分子化学键仍为零。
-    valid_bonds = valid_right.unsqueeze(2) & valid_right.unsqueeze(1)
-    pair_index, row, column = valid_bonds.nonzero(as_tuple=True)
-    offset = left_sizes[pair_index]
-    bonds[pair_index, offset + row, offset + column] = drug2.bonds[pair_index, row, column]
-
-    lengths = left_sizes + right_sizes
-    padding = torch.arange(width, device=features.device)[None, :] >= lengths[:, None]
-    return features, bonds, padding
+    row, column = pairs.bond_index
+    bonds = pairs.bond_weight.new_zeros((batch_size, width, width))
+    bonds[pair_index[row], local_atom[row], local_atom[column]] = pairs.bond_weight
+    padding = torch.arange(width, device=device)[None, :] >= lengths[:, None]
+    return features.view(batch_size, width, atom_dim), bonds, padding, flat_atom
 
 
 class GraphRefinementBlock(nn.Module):
@@ -135,21 +125,25 @@ class MolBridge(nn.Module):
         return adjacency.masked_fill(padded_edges, 0)
 
     def forward(
-        self, drug1: MoleculeGraph | MoleculeBatch, drug2: MoleculeGraph | MoleculeBatch
+        self, drug1: DrugPairBatch | MoleculeGraph | MoleculeEdges | MoleculeBatch,
+        drug2: MoleculeGraph | MoleculeEdges | MoleculeBatch | None = None,
     ) -> Tensor:
-        """输入单个药对或两列一一对应的分子，返回 [药对数, 类别数] 的分数。"""
-        if isinstance(drug1, MoleculeGraph):
-            drug1 = MoleculeBatch.from_graphs([drug1])
-        if isinstance(drug2, MoleculeGraph):
-            drug2 = MoleculeBatch.from_graphs([drug2])
-        atom_features, bonds, padding_mask = assemble_pair(drug1, drug2)
+        """接收紧凑药对批次，也支持像 model(drug1, drug2) 一样通过两种分子调用。"""
+        if isinstance(drug1, DrugPairBatch):
+            pairs = drug1
+        else:
+            if drug2 is None:
+                raise ValueError("请提供药对的两侧分子")
+            first = drug1.graphs() if isinstance(drug1, MoleculeBatch) else (drug1,)
+            second = drug2.graphs() if isinstance(drug2, MoleculeBatch) else (drug2,)
+            pairs = DrugPairBatch.from_columns(first, second)
+
+        atom_features, bonds, padding_mask, flat_atom = assemble_pair(pairs)
         atoms = self.atom_encoder(atom_features)
         adjacency = self.joint_adjacency(atoms, bonds, padding_mask)
 
-        # 三层共用同一份真实原子索引。没有补位时直接用原来的批量 FFN。
-        real_indices = None
-        if sum(drug1.sizes) + sum(drug2.sizes) < padding_mask.numel():
-            real_indices = (~padding_mask).flatten().nonzero(as_tuple=True)[0]
+        # FFN 复用拼图时算出的真实原子索引。
+        real_indices = flat_atom if len(flat_atom) < padding_mask.numel() else None
 
         # 读出同时使用初始特征与每一层的输出，保留不同传播深度的信息。
         multiscale = atoms

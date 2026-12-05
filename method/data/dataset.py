@@ -1,4 +1,4 @@
-"""读取药对 CSV，缓存单分子图，并将两列药物分别打包。"""
+"""读取药对 CSV，缓存单分子输入并按药对紧凑组批。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ from typing import NamedTuple
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from .molecule import MoleculeBatch, MoleculeGraph, molecule_graph
+from .molecule import MoleculeEdges, MoleculeGraph, molecule_graph
+from .pair import DrugPairBatch
 
 
 class DrugPair(NamedTuple):
@@ -24,7 +25,7 @@ class DrugPairDataset(Dataset):
     def __init__(
         self,
         path: str | Path,
-        molecule_cache: dict[str, MoleculeGraph] | None = None,
+        molecule_cache: dict[str, MoleculeEdges] | None = None,
         *,
         num_classes: int | None = None,
     ):
@@ -56,7 +57,7 @@ class DrugPairDataset(Dataset):
                 for smiles in (first, second):
                     if smiles not in self.molecule_cache:
                         try:
-                            self.molecule_cache[smiles] = molecule_graph(smiles)
+                            self.molecule_cache[smiles] = molecule_graph(smiles).to_edges()
                         except (ValueError, RuntimeError) as exc:
                             raise ValueError(f"{location} 无效 SMILES {smiles!r}：{exc}") from exc
                 self.records.append(DrugPair(first, second, label))
@@ -66,17 +67,17 @@ class DrugPairDataset(Dataset):
     def __len__(self) -> int:
         return len(self.records)
 
-    def __getitem__(self, index: int) -> tuple[MoleculeGraph, MoleculeGraph, int]:
+    def __getitem__(self, index: int) -> tuple[MoleculeEdges, MoleculeEdges, int]:
         first, second, label = self.records[index]
         return self.molecule_cache[first], self.molecule_cache[second], label
 
 
-def collate_pairs(samples: list[tuple[MoleculeGraph, MoleculeGraph, int]]) -> tuple[
-    MoleculeBatch, MoleculeBatch, torch.Tensor
-]:
-    """两列分子分别打包。两列的同一行组成一个药对，对应同一行标签。"""
+def collate_pairs(
+    samples: list[tuple[MoleculeEdges | MoleculeGraph, MoleculeEdges | MoleculeGraph, int]],
+) -> tuple[DrugPairBatch, torch.Tensor]:
+    """数据和标签按同一药对顺序排列，传给模型前不做原子补位。"""
     first, second, labels = zip(*samples)
-    return MoleculeBatch.from_graphs(first), MoleculeBatch.from_graphs(second), torch.tensor(labels)
+    return DrugPairBatch.from_columns(first, second), torch.tensor(labels)
 
 
 def make_loader(path, num_classes, cache, settings, *, shuffle=False):

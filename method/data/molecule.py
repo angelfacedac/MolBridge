@@ -15,6 +15,19 @@ class MoleculeGraph(NamedTuple):
     features: Tensor
     bonds: Tensor
 
+    def to_edges(self) -> "MoleculeEdges":
+        """提取原邻接的非零位置，保留方向、自环和键权重。"""
+        row, column = self.bonds.nonzero(as_tuple=True)
+        return MoleculeEdges(self.features, torch.stack((row, column)), self.bonds[row, column])
+
+
+class MoleculeEdges(NamedTuple):
+    """缓存的单分子输入，化学键坐标使用分子内的原子编号。"""
+
+    features: Tensor
+    bond_index: Tensor
+    bond_weight: Tensor
+
 
 class MoleculeBatch(NamedTuple):
     """一列独立分子，按该列最长分子补齐，sizes 保存各分子的真实原子数。"""
@@ -36,6 +49,11 @@ class MoleculeBatch(NamedTuple):
 
     def to(self, device: torch.device) -> "MoleculeBatch":
         return MoleculeBatch(self.features.to(device), self.bonds.to(device), self.sizes)
+
+    def graphs(self) -> tuple[MoleculeGraph, ...]:
+        """将两列分子输入接口使用的旧批次还原为单分子视图。"""
+        return tuple(MoleculeGraph(self.features[i, :size], self.bonds[i, :size, :size])
+                     for i, size in enumerate(self.sizes))
 
 
 def molecule_graph(smiles: str) -> MoleculeGraph:

@@ -52,10 +52,10 @@ def learning_rate(epoch, *, peak_lr, epochs, warmup_epochs):
 def train_epoch(model, loader, optimizer, device, *, clip_norm):
     model.train()
     total_loss = 0.0
-    for drug1, drug2, labels in loader:
-        drug1, drug2, labels = drug1.to(device), drug2.to(device), labels.to(device)
+    for pairs, labels in loader:
+        pairs, labels = pairs.to(device), labels.to(device)
         optimizer.zero_grad(set_to_none=True)
-        scores = model(drug1, drug2)
+        scores = model(pairs)
         loss = batch_loss(scores, labels)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), clip_norm, error_if_nonfinite=True)
@@ -69,9 +69,9 @@ def evaluate(model, loader, device):
     model.eval()
     predictions, labels = [], []
     total_loss = 0.0
-    for drug1, drug2, target in loader:
-        drug1, drug2, target = drug1.to(device), drug2.to(device), target.to(device)
-        scores = model(drug1, drug2)
+    for pairs, target in loader:
+        pairs, target = pairs.to(device), target.to(device)
+        scores = model(pairs)
         total_loss += batch_loss(scores, target).item() * len(target)
         predicted = (scores[:, 0] > 0).long() if scores.shape[1] == 1 else scores.argmax(dim=1)
         predictions.extend(predicted.cpu().tolist())

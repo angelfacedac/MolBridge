@@ -148,9 +148,9 @@ class TrainingStrategyTest(unittest.TestCase):
         torch.manual_seed(17)
         reference.train()
         expected_loss, original_norms = 0.0, []
-        for first, second, labels in loader:
+        for pairs, labels in loader:
             expected_optimizer.zero_grad(set_to_none=True)
-            loss = torch.nn.functional.cross_entropy(reference(first, second), labels)
+            loss = torch.nn.functional.cross_entropy(reference(pairs), labels)
             loss.backward()
             norm = torch.nn.utils.clip_grad_norm_(reference.parameters(), 0.05, error_if_nonfinite=True)
             original_norms.append(norm.item())
