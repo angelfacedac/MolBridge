@@ -1,6 +1,6 @@
-"""数据层与模型共用的单分子图和分子批次。"""
+"""单分子的原子特征和化学键。"""
 
-from typing import NamedTuple, Sequence
+from typing import NamedTuple
 
 import torch
 from torch import Tensor
@@ -27,33 +27,6 @@ class MoleculeEdges(NamedTuple):
     features: Tensor
     bond_index: Tensor
     bond_weight: Tensor
-
-
-class MoleculeBatch(NamedTuple):
-    """一列独立分子，按该列最长分子补齐，sizes 保存各分子的真实原子数。"""
-
-    features: Tensor
-    bonds: Tensor
-    sizes: tuple[int, ...]
-
-    @classmethod
-    def from_graphs(cls, graphs: Sequence[MoleculeGraph]) -> "MoleculeBatch":
-        sizes = tuple(len(graph.features) for graph in graphs)
-        width = max(sizes)
-        features = graphs[0].features.new_zeros((len(graphs), width, graphs[0].features.size(-1)))
-        bonds = graphs[0].bonds.new_zeros((len(graphs), width, width))
-        for i, (graph, size) in enumerate(zip(graphs, sizes)):
-            features[i, :size] = graph.features
-            bonds[i, :size, :size] = graph.bonds
-        return cls(features, bonds, sizes)
-
-    def to(self, device: torch.device) -> "MoleculeBatch":
-        return MoleculeBatch(self.features.to(device), self.bonds.to(device), self.sizes)
-
-    def graphs(self) -> tuple[MoleculeGraph, ...]:
-        """将两列分子输入接口使用的旧批次还原为单分子视图。"""
-        return tuple(MoleculeGraph(self.features[i, :size], self.bonds[i, :size, :size])
-                     for i, size in enumerate(self.sizes))
 
 
 def molecule_graph(smiles: str) -> MoleculeGraph:

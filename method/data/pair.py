@@ -20,13 +20,14 @@ class DrugPairBatch(NamedTuple):
     max_atoms: int  # 当前批次最长药对的原子数。
 
     @classmethod
-    def from_columns(
-        cls, first: Sequence[MoleculeEdges | MoleculeGraph], second: Sequence[MoleculeEdges | MoleculeGraph]
+    def from_pairs(
+        cls, pairs: Sequence[tuple[MoleculeEdges | MoleculeGraph, MoleculeEdges | MoleculeGraph]]
     ) -> "DrugPairBatch":
-        if len(first) != len(second) or not first:
-            raise ValueError("药对两侧的分子数量必须相同且非空")
+        """将 [(左药, 右药), ...] 按原顺序打包。"""
+        if not pairs:
+            raise ValueError("药对批次不能为空")
         molecules = [graph.to_edges() if isinstance(graph, MoleculeGraph) else graph
-                     for pair in zip(first, second) for graph in pair]
+                     for left, right in pairs for graph in (left, right)]
         starts = list(accumulate((len(graph.features) for graph in molecules), initial=0))
         pair_starts = starts[::2]
         features = torch.cat([graph.features for graph in molecules])

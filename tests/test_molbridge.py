@@ -5,7 +5,7 @@ from copy import deepcopy
 
 import torch
 
-from method.data import MoleculeBatch, collate_pairs, molecule_graph
+from method.data import DrugPairBatch, collate_pairs, molecule_graph
 from method.model import MolBridge, assemble_pair
 from method.train import batch_loss, evaluate
 
@@ -47,11 +47,6 @@ class MolBridgeTests(unittest.TestCase):
         for i, (left, right) in enumerate([(small, large), (large, small)]):
             torch.testing.assert_close(features[i], torch.cat([left.features, right.features]))
             torch.testing.assert_close(bonds[i], torch.block_diag(left.bonds, right.bonds))
-        drug1 = MoleculeBatch.from_graphs([small, large])
-        drug2 = MoleculeBatch.from_graphs([large, small])
-        torch.testing.assert_close(self.model(pairs), self.model(drug1, drug2), rtol=0, atol=0)
-        with self.assertRaisesRegex(ValueError, "数量"):
-            self.model(small, drug2)
 
     def test_batched_assembly_matches_individual_pairs(self):
         """单药对与混合长短的批次都应保留原子顺序、键权重和全部补位。"""
@@ -84,10 +79,10 @@ class MolBridgeTests(unittest.TestCase):
         self.model.eval()
         alone = collate_pairs([self.pair])
         mixed = collate_pairs([self.pair, (molecule_graph("CCCO"), molecule_graph("CN"), 0)])
+        left, right, _ = self.pair
+        single = DrugPairBatch.from_pairs([(left, right)])
         with torch.inference_mode():
-            scores = self.model(*self.pair[:2])
-            left, right, _ = self.pair
-            torch.testing.assert_close(scores, self.model(left.to_edges(), right.to_edges()))
+            scores = self.model(single)
             torch.testing.assert_close(scores, self.model(alone[0]))
             padded_scores = self.model(mixed[0])
             torch.testing.assert_close(scores[0], padded_scores[0], rtol=1e-5, atol=1e-5)

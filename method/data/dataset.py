@@ -76,8 +76,9 @@ def collate_pairs(
     samples: list[tuple[MoleculeEdges | MoleculeGraph, MoleculeEdges | MoleculeGraph, int]],
 ) -> tuple[DrugPairBatch, torch.Tensor]:
     """数据和标签按同一药对顺序排列，传给模型前不做原子补位。"""
-    first, second, labels = zip(*samples)
-    return DrugPairBatch.from_columns(first, second), torch.tensor(labels)
+    pairs = [(left, right) for left, right, _ in samples]
+    labels = torch.tensor([label for _, _, label in samples])
+    return DrugPairBatch.from_pairs(pairs), labels
 
 
 def make_loader(path, num_classes, cache, settings, *, shuffle=False):

@@ -5,7 +5,7 @@ import math
 import torch
 from torch import Tensor, nn
 
-from .data.molecule import ATOM_DIM, MoleculeBatch, MoleculeEdges, MoleculeGraph
+from .data.molecule import ATOM_DIM
 from .data.pair import DrugPairBatch
 
 
@@ -124,21 +124,9 @@ class MolBridge(nn.Module):
         padded_edges = padding_mask.unsqueeze(1) | padding_mask.unsqueeze(2)
         return adjacency.masked_fill(padded_edges, 0)
 
-    def forward(
-        self, drug1: DrugPairBatch | MoleculeGraph | MoleculeEdges | MoleculeBatch,
-        drug2: MoleculeGraph | MoleculeEdges | MoleculeBatch | None = None,
-    ) -> Tensor:
-        """接收紧凑药对批次，也支持像 model(drug1, drug2) 一样通过两种分子调用。"""
-        if isinstance(drug1, DrugPairBatch):
-            pairs = drug1
-        else:
-            if drug2 is None:
-                raise ValueError("请提供药对的两侧分子")
-            first = drug1.graphs() if isinstance(drug1, MoleculeBatch) else (drug1,)
-            second = drug2.graphs() if isinstance(drug2, MoleculeBatch) else (drug2,)
-            pairs = DrugPairBatch.from_columns(first, second)
-
-        atom_features, bonds, padding_mask, flat_atom = assemble_pair(pairs)
+    def forward(self, batch: DrugPairBatch) -> Tensor:
+        """对一批药对建图、传播并分类，返回每个药对的类别分数。"""
+        atom_features, bonds, padding_mask, flat_atom = assemble_pair(batch)
         atoms = self.atom_encoder(atom_features)
         adjacency = self.joint_adjacency(atoms, bonds, padding_mask)
 
@@ -150,5 +138,5 @@ class MolBridge(nn.Module):
         for block in self.blocks:
             atoms = block(atoms, adjacency, real_indices)
             multiscale = multiscale + atoms
-        pairs = multiscale.masked_fill(padding_mask.unsqueeze(-1), 0).sum(dim=1)
-        return self.classifier(pairs)
+        pair_features = multiscale.masked_fill(padding_mask.unsqueeze(-1), 0).sum(dim=1)
+        return self.classifier(pair_features)
