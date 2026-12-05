@@ -49,6 +49,29 @@ class MolBridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "数量"):
             self.model(small, drug2)
 
+    def test_batched_assembly_matches_individual_pairs(self):
+        """单药对与混合长短的批次都应保留原子顺序、键权重和全部补位。"""
+        short = molecule_graph("N")
+        long = molecule_graph("CCCCO")
+        weighted = long._replace(bonds=long.bonds * torch.arange(1, 6)[:, None])
+        batches = [[(weighted, short, 0)],
+                   [(short, weighted, 0), (long, short, 1), (short, short, 2)]]
+        for samples in batches:
+            with self.subTest(batch_size=len(samples)):
+                first, second, _ = collate_pairs(samples)
+                features, bonds, padding = assemble_pair(first, second)
+                width = max(len(left.features) + len(right.features) for left, right, _ in samples)
+                self.assertEqual(features.shape[:2], (len(samples), width))
+                for index, (left, right, _) in enumerate(samples):
+                    atoms = torch.cat([left.features, right.features])
+                    adjacency = torch.block_diag(left.bonds, right.bonds)
+                    missing = width - len(atoms)
+                    torch.testing.assert_close(features[index], torch.nn.functional.pad(atoms, (0, 0, 0, missing)),
+                                               rtol=0, atol=0)
+                    torch.testing.assert_close(bonds[index], torch.nn.functional.pad(adjacency, (0, missing, 0, missing)),
+                                               rtol=0, atol=0)
+                    torch.testing.assert_close(padding[index], torch.arange(width) >= len(atoms))
+
     def test_other_pair_padding_does_not_change_prediction(self):
         """同一对药单独评估或和更长的药对一起评估，分数应一致。"""
         self.model.eval()

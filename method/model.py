@@ -17,16 +17,25 @@ def assemble_pair(drug1: MoleculeBatch, drug2: MoleculeBatch) -> tuple[Tensor, T
     features = drug1.features.new_zeros((batch_size, width, drug1.features.size(-1)))
     bonds = drug1.bonds.new_zeros((batch_size, width, width))
 
-    # 两个分子的化学键分别放在对角块，跨分子位置留给后续的 Q/K 建图。
+    # 左侧分子从联合图的起点开始，可以整批复制。
     first_width = drug1.features.size(1)
     features[:, :first_width] = drug1.features
     bonds[:, :first_width, :first_width] = drug1.bonds
-    for i, (start, size) in enumerate(zip(drug1.sizes, drug2.sizes)):
-        end = start + size
-        features[i, start:end] = drug2.features[i, :size]
-        bonds[i, start:end, start:end] = drug2.bonds[i, :size, :size]
 
-    lengths = torch.tensor(pair_sizes, device=features.device)
+    # 右侧分子在每个药对内偏移左侧的真实原子数，补位部分不写入。
+    left_sizes, right_sizes = torch.tensor((drug1.sizes, drug2.sizes), device=features.device)
+    right_positions = torch.arange(drug2.features.size(1), device=features.device)
+    valid_right = right_positions[None, :] < right_sizes[:, None]
+    pair_index, atom = valid_right.nonzero(as_tuple=True)
+    features[pair_index, left_sizes[pair_index] + atom] = drug2.features[pair_index, atom]
+
+    # 化学键的行和列使用相同偏移，跨分子化学键仍为零。
+    valid_bonds = valid_right.unsqueeze(2) & valid_right.unsqueeze(1)
+    pair_index, row, column = valid_bonds.nonzero(as_tuple=True)
+    offset = left_sizes[pair_index]
+    bonds[pair_index, offset + row, offset + column] = drug2.bonds[pair_index, row, column]
+
+    lengths = left_sizes + right_sizes
     padding = torch.arange(width, device=features.device)[None, :] >= lengths[:, None]
     return features, bonds, padding
 
