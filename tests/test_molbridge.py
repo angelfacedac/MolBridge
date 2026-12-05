@@ -1,6 +1,7 @@
 """覆盖联合图的构造、填充和单样本训练。可用 unittest discover -s tests 运行。"""
 
 import unittest
+from copy import deepcopy
 
 import torch
 
@@ -60,6 +61,41 @@ class MolBridgeTests(unittest.TestCase):
             torch.testing.assert_close(scores[0], padded_scores[0], rtol=1e-5, atol=1e-5)
             _, predictions = evaluate(self.model, [alone], "cpu")
         self.assertEqual(predictions, scores.argmax(1).tolist())
+
+    def test_compact_ffn_matches_dense_predictions_and_gradients(self):
+        """长度不同的药对只把真实原子送入各层 FFN，输出和梯度对照原始计算。"""
+        model = self.model.eval()
+        reference = deepcopy(model)
+        first, second, labels = collate_pairs([
+            self.pair, (molecule_graph("CCCCO"), molecule_graph("CN"), 0),
+            (molecule_graph("N"), molecule_graph("CCO"), 1),
+        ])
+        shapes = []
+
+        def record_shape(_module, inputs):
+            shapes.append(tuple(inputs[0].shape))
+
+        for block in model.blocks:
+            self.addCleanup(block.ffn.register_forward_pre_hook(record_shape).remove)
+        actual = model(first, second)
+        self.assertEqual(shapes, [(14, 8)] * len(model.blocks))
+
+        features, bonds, padding = assemble_pair(first, second)
+        atoms = reference.atom_encoder(features)
+        adjacency = reference.joint_adjacency(atoms, bonds, padding)
+        multiscale = atoms
+        for block in reference.blocks:
+            atoms = block(atoms, adjacency)
+            multiscale = multiscale + atoms
+        expected = reference.classifier(multiscale.masked_fill(padding.unsqueeze(-1), 0).sum(dim=1))
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+        self.assertEqual(actual.argmax(1).tolist(), expected.argmax(1).tolist())
+
+        batch_loss(actual, labels).backward()
+        batch_loss(expected, labels).backward()
+        for (name, parameter), expected_parameter in zip(model.named_parameters(), reference.parameters()):
+            with self.subTest(parameter=name):
+                torch.testing.assert_close(parameter.grad, expected_parameter.grad, rtol=1e-5, atol=1e-6)
 
     def test_qk_matches_multihead_attention_weights(self):
         """相同 Q/K 参数下，对照 PyTorch 的多头边权，覆盖补位和训练时的 dropout。"""

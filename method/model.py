@@ -46,10 +46,17 @@ class GraphRefinementBlock(nn.Module):
         )
         self.ffn_norm = nn.LayerNorm(hidden_dim)
 
-    def forward(self, atoms: Tensor, adjacency: Tensor) -> Tensor:
+    def forward(self, atoms: Tensor, adjacency: Tensor, real_indices: Tensor | None = None) -> Tensor:
         messages = adjacency @ atoms
         atoms = self.message_norm(atoms + messages)
-        return self.ffn_norm(atoms + self.ffn(atoms))
+        if real_indices is None:
+            return self.ffn_norm(atoms + self.ffn(atoms))
+
+        # LayerNorm 和 FFN 都逐原子计算，补位行可跳过，传播前再恢复批次形状。
+        flat_atoms = atoms.flatten(0, 1)
+        real_atoms = flat_atoms.index_select(0, real_indices)
+        updated = self.ffn_norm(real_atoms + self.ffn(real_atoms))
+        return updated.new_zeros(flat_atoms.shape).index_copy_(0, real_indices, updated).view_as(atoms)
 
 
 class MolBridge(nn.Module):
@@ -130,10 +137,15 @@ class MolBridge(nn.Module):
         atoms = self.atom_encoder(atom_features)
         adjacency = self.joint_adjacency(atoms, bonds, padding_mask)
 
+        # 三层共用同一份真实原子索引。没有补位时直接用原来的批量 FFN。
+        real_indices = None
+        if sum(drug1.sizes) + sum(drug2.sizes) < padding_mask.numel():
+            real_indices = (~padding_mask).flatten().nonzero(as_tuple=True)[0]
+
         # 读出同时使用初始特征与每一层的输出，保留不同传播深度的信息。
         multiscale = atoms
         for block in self.blocks:
-            atoms = block(atoms, adjacency)
+            atoms = block(atoms, adjacency, real_indices)
             multiscale = multiscale + atoms
         pairs = multiscale.masked_fill(padding_mask.unsqueeze(-1), 0).sum(dim=1)
         return self.classifier(pairs)
