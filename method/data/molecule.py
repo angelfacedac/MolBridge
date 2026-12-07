@@ -29,12 +29,10 @@ class MoleculeEdges(NamedTuple):
     bond_weight: Tensor
 
 
-def molecule_graph(smiles: str) -> MoleculeGraph:
-    """生成全部原子的特征和带自环的化学键图。"""
+def canonical_molecule(smiles: str):
+    """生成原子编号与 C24 一致的 RDKit 分子。"""
     # 只有从 SMILES 构图时才需要化学工具，模型可以直接接收已有的张量。
     from rdkit import Chem
-    from .features import atom_features
-
     mol = Chem.MolFromSmiles(smiles)
     if mol is None or mol.GetNumAtoms() == 0:
         raise ValueError("无法解析为含原子的分子")
@@ -42,8 +40,19 @@ def molecule_graph(smiles: str) -> MoleculeGraph:
     mol = Chem.MolFromSmiles(Chem.MolToSmiles(mol, canonical=True))
     if mol is None:
         raise ValueError("规范化后的分子无法解析")
-    mol = Chem.RenumberAtoms(mol, list(Chem.CanonicalRankAtoms(mol)))
+    return Chem.RenumberAtoms(mol, list(Chem.CanonicalRankAtoms(mol)))
+
+
+def atom_graph(mol) -> MoleculeGraph:
+    """生成全部原子的特征和带自环的化学键图。"""
+    from rdkit import Chem
+    from .features import atom_features
+
     features = torch.tensor([atom_features(atom) for atom in mol.GetAtoms()], dtype=torch.float32)
     bonds = torch.tensor(Chem.GetAdjacencyMatrix(mol), dtype=torch.float32)
     bonds.fill_diagonal_(1)
     return MoleculeGraph(features, bonds)
+
+
+def molecule_graph(smiles: str) -> MoleculeGraph:
+    return atom_graph(canonical_molecule(smiles))

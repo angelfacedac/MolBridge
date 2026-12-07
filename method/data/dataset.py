@@ -11,6 +11,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from .molecule import MoleculeEdges, MoleculeGraph
+from .motif import MoleculeMotifs, MotifPairBatch
 from .pair import DrugPairBatch
 
 
@@ -55,14 +56,14 @@ def read_pairs(path: str | Path, num_classes: int | None = None) -> list[DrugPai
 class DrugPairDataset(Dataset):
     """按记录顺序取出缓存的两侧分子及对应标签。"""
 
-    def __init__(self, records: Sequence[DrugPair], molecule_cache: Mapping[str, MoleculeEdges]):
+    def __init__(self, records: Sequence[DrugPair], molecule_cache: Mapping[str, MoleculeEdges | MoleculeMotifs]):
         self.records = records
         self.molecule_cache = molecule_cache
 
     def __len__(self) -> int:
         return len(self.records)
 
-    def __getitem__(self, index: int) -> tuple[MoleculeEdges, MoleculeEdges, int]:
+    def __getitem__(self, index: int) -> tuple[MoleculeEdges | MoleculeMotifs, MoleculeEdges | MoleculeMotifs, int]:
         first, second, label = self.records[index]
         return self.molecule_cache[first], self.molecule_cache[second], label
 
@@ -76,7 +77,16 @@ def collate_pairs(
     return DrugPairBatch.from_pairs(pairs), labels
 
 
+def collate_motif_pairs(
+    samples: list[tuple[MoleculeMotifs, MoleculeMotifs, int]],
+) -> tuple[MotifPairBatch, torch.Tensor]:
+    pairs = [(left, right) for left, right, _ in samples]
+    labels = torch.tensor([label for _, _, label in samples])
+    return MotifPairBatch.from_pairs(pairs), labels
+
+
 def make_loader(records, cache, settings, *, shuffle=False):
     dataset = DrugPairDataset(records, cache)
+    collate = collate_motif_pairs if isinstance(next(iter(cache.values()), None), MoleculeMotifs) else collate_pairs
     return DataLoader(dataset, batch_size=settings["batch_size"], shuffle=shuffle,
-                      num_workers=settings["num_workers"], collate_fn=collate_pairs)
+                      num_workers=settings["num_workers"], collate_fn=collate)

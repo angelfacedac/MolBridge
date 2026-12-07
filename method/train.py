@@ -94,10 +94,10 @@ def evaluate(model, loader, device, *, collect_probabilities=False):
     return metrics, predictions, probabilities
 
 
-def prepare_splits(data_root, folder, splits, num_classes):
+def prepare_splits(data_root, folder, splits, num_classes, *, with_motifs=False):
     records = {split: read_pairs(folder / f"{split}.csv", num_classes) for split in splits}
     smiles = (smiles for rows in records.values() for first, second, _ in rows for smiles in (first, second))
-    return records, prepare_molecule_cache(data_root, smiles)
+    return records, prepare_molecule_cache(data_root, smiles, with_motifs=with_motifs)
 
 
 def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
@@ -112,8 +112,10 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
         for split, digest in hashes.items():
             if digest != expected.get(split):
                 raise ValueError(f"{folder / (split + '.csv')} 的 SHA-256 与 {hash_file} 记录不符。")
-    records, cache = prepare_splits(data_root, folder, saved["test_splits"], saved["model_args"]["num_classes"])
-    model = MolBridge(**saved["model_args"])
+    model_args = saved["model_args"]
+    model = MolBridge(**model_args)
+    records, cache = prepare_splits(data_root, folder, saved["test_splits"], model_args["num_classes"],
+                                    with_motifs=model.motif_graph is not None)
     model.load_state_dict(saved["weights"])
     model.to(device)
     if output_dir is None:
@@ -136,7 +138,8 @@ def train_fold(config, dataset, fold, data_root, directory, device):
     np.random.seed(settings["seed"])
     torch.manual_seed(settings["seed"])
     folder = data_root / dataset / str(fold)
-    records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"])
+    records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"],
+                                    with_motifs=model_args.get("use_motif_graph", False))
     train_loader = make_loader(records["train"], cache, settings, shuffle=True)
     valid_loader = make_loader(records["val"], cache, settings)
     model = MolBridge(**model_args).to(device)

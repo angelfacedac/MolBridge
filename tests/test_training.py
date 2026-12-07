@@ -33,8 +33,13 @@ class TrainingPipelineTest(unittest.TestCase):
     def test_bond_only_checkpoint_and_independent_evaluation(self):
         self._check_checkpoint_evaluation(use_learned_graph=False)
 
-    def _check_checkpoint_evaluation(self, *, use_learned_graph):
+    def test_motif_checkpoint_and_independent_evaluation(self):
+        self._check_checkpoint_evaluation(use_learned_graph=False, use_motif_graph=True)
+
+    def _check_checkpoint_evaluation(self, *, use_learned_graph, use_motif_graph=False):
         pairs = [("CO", "N", 0), ("C", "CC", 1), ("CN", "O", 0)]
+        if use_motif_graph:
+            pairs[0] = ("CCCOCC", "CCOCC", 0)
         splits = {
             "train": pairs,
             "val": [("O", "CCC", 0)],
@@ -47,7 +52,8 @@ class TrainingPipelineTest(unittest.TestCase):
             "data_root": "data", "output_root": "runs", "device": "cpu", "dataset": "tiny",
             "datasets": {"tiny": {"num_classes": 2, "folds": [0], "test_splits": test_splits}},
             "model": {"hidden_dim": 8, "classifier_dim": 8, "ffn_dim": 16,
-                      "num_layers": 1, "num_heads": 2, "dropout": 0, "use_learned_graph": use_learned_graph},
+                      "num_layers": 2 if use_motif_graph else 1, "num_heads": 2, "dropout": 0,
+                      "use_learned_graph": use_learned_graph, "use_motif_graph": use_motif_graph},
             "training": {"seed": 42, "batch_size": 2, "num_workers": 0, "lr": 0.001,
                          "weight_decay": 0, "clip_norm": 1.0, "epochs": 3, "warmup_epochs": 1, "patience": 0},
         }
@@ -90,6 +96,8 @@ class TrainingPipelineTest(unittest.TestCase):
             saved = torch.load(output / "best.pt", map_location="cpu", weights_only=True)
             self.assertIs(saved["model_args"]["use_learned_graph"], use_learned_graph)
             self.assertEqual("edge_qk.weight" in saved["weights"], use_learned_graph)
+            self.assertIs(saved["model_args"]["use_motif_graph"], use_motif_graph)
+            self.assertEqual("motif_graph.edge_qk.weight" in saved["weights"], use_motif_graph)
             history = read_rows(output / "history.csv")
             self.assertEqual([float(row["val_macro_f1"]) for row in history], [1.0, 1.0, 0.0])
             self.assertEqual(observed_learning_rates, [0.001, 0.001, 0.0])
@@ -98,8 +106,10 @@ class TrainingPipelineTest(unittest.TestCase):
             self.assertEqual(manifest["config"], config)
             report = json.loads((output / "metrics.json").read_text(encoding="utf-8"))
             self.assertEqual(report["epoch"], 1)
-            self.assertTrue((root / "data" / "molecule_cache.pt").is_file())
-            with patch("method.data.cache.molecule_graph", side_effect=AssertionError("重评应使用持久化缓存")):
+            cache_name = "motif_cache.pt" if use_motif_graph else "molecule_cache.pt"
+            self.assertTrue((root / "data" / cache_name).is_file())
+            builder = "molecule_motifs" if use_motif_graph else "molecule_graph"
+            with patch(f"method.data.cache.{builder}", side_effect=AssertionError("重评应使用持久化缓存")):
                 with patch.object(sys, "argv", [*command, "--evaluate", str(output / "best.pt")]), redirect_stdout(io.StringIO()):
                     main()
 
@@ -133,7 +143,7 @@ class TrainingStrategyTest(unittest.TestCase):
         })
         self.assertEqual(config["model"], {
             "hidden_dim": 256, "classifier_dim": 256, "ffn_dim": 2048,
-            "num_layers": 3, "num_heads": 4, "dropout": 0.1, "use_learned_graph": True,
+            "num_layers": 3, "num_heads": 4, "dropout": 0.1, "use_learned_graph": True, "use_motif_graph": False,
         })
 
     def test_c24_learning_rate_and_short_runs(self):
