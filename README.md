@@ -54,6 +54,8 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt --device cpu
 
 每次训练创建单独的 `runs/` 子目录。每折只用验证集 Macro-F1 选模，同分保留较早轮次。测试读取保存的 `best.pt`。Deng 和 Ryu 评估 test，inductive 分别评估 s1 和 s2。每次独立重评在权重旁新建 eval 目录。
 
+运行目录下的 `config.yml` 保存实际生效的配置，包括命令行指定的数据集、折号和设备，以及数据和输出根目录的绝对路径。用 `python main.py --config runs/<运行目录>/config.yml` 可用同一配置重跑。
+
 `run.json` 记录配置、实际折号、设备、PyTorch 版本和代码版本。各折目录包含切分哈希、训练曲线 CSV、最优权重、指标和逐样本预测。汇总报告逐折结果及等权平均。Macro-F1 按出现于真实或预测标签中的每个类别分别计算 F1 后取平均。
 
 测试预测 CSV 中的 `prob_0`、`prob_1` 等列存储对应标签的预测概率。测试指标中的 `macro_auroc` 和 `macro_aupr` 对测试集实际出现的类别做一对其余的等权平均，AUPR 使用 average precision。只有一个真实类别时两项记为 `null`，跨折平均使用有定义的折。

@@ -26,6 +26,41 @@ def read_rows(path):
 
 
 class TrainingPipelineTest(unittest.TestCase):
+    def test_saved_run_config_replays_cli_overrides(self):
+        config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yml").read_text())
+        config.update(data_root="inputs", output_root="artifacts", device="cpu")
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            source = root / "experiment.yml"
+            source.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+            def run_fold(config, dataset, fold, data_root, directory, device):
+                self.assertTrue((directory.parent / "config.yml").is_file())
+                return {"test": {"accuracy": 1.0}}
+
+            command = ["main.py", "--config", str(source), "--dataset", "Deng_metabolism",
+                       "--fold", "4", "2", "--device", "cuda"]
+            with patch("method.train.train_fold", side_effect=run_fold) as folds, redirect_stdout(io.StringIO()):
+                with patch.object(sys, "argv", command), patch("torch.cuda.current_device", return_value=3):
+                    main()
+
+                snapshot, = (root / "artifacts").glob("*/config.yml")
+                effective = yaml.safe_load(snapshot.read_text(encoding="utf-8"))
+                expected = deepcopy(config)
+                expected.update(dataset="Deng_metabolism", device="cuda:3", data_root=str(root / "inputs"),
+                                output_root=str(root / "artifacts"))
+                expected["datasets"]["Deng_metabolism"]["folds"] = [4, 2]
+                self.assertEqual(effective, expected)
+
+                with patch.object(sys, "argv", ["main.py", "--config", str(snapshot)]):
+                    main()
+
+            actual = [(call.args[1], call.args[2], call.args[3], str(call.args[5]))
+                      for call in folds.call_args_list]
+            self.assertEqual(actual, [("Deng_metabolism", i, root / "inputs", "cuda:3") for i in (4, 2)] * 2)
+            self.assertEqual(len(list((root / "artifacts").glob("*/config.yml"))), 2)
+            self.assertEqual(yaml.safe_load(source.read_text(encoding="utf-8")), config)
+
     def test_best_checkpoint_and_independent_evaluation(self):
         """三轮含同分与退步，早停关闭，选中首个最佳权重并独立重评。"""
         self._check_checkpoint_evaluation(use_learned_graph=True)

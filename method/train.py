@@ -6,6 +6,7 @@ import json
 import math
 import random
 import subprocess
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from statistics import mean
@@ -14,6 +15,7 @@ from tempfile import mkdtemp
 import numpy as np
 import torch
 import torch.nn.functional as F
+import yaml
 
 from .data import make_loader, prepare_molecule_cache, read_pairs
 from .metrics import classification_metrics, ranking_metrics, write_predictions
@@ -210,10 +212,20 @@ def train(config, dataset, folds, data_root, output_root, device):
     if (not all(math.isfinite(settings[key]) for key in ("lr", "weight_decay", "clip_norm"))
             or settings["lr"] <= 0 or settings["weight_decay"] < 0 or settings["clip_norm"] <= 0):
         raise ValueError("lr 和 clip_norm 必须为有限正数，weight_decay 必须为有限非负数。")
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
     output_root.mkdir(parents=True, exist_ok=True)
     prefix = f"{dataset}-{datetime.now():%Y%m%d-%H%M%S}-"
     directory = Path(mkdtemp(prefix=prefix, dir=output_root))
     print(f"训练目录 {directory}", flush=True)
+    resolved_config = deepcopy(config)
+    resolved_config.update(dataset=dataset, device=str(device), data_root=str(data_root.resolve()),
+                           output_root=str(output_root.resolve()))
+    resolved_config["datasets"][dataset]["folds"] = list(folds)
+    (directory / "config.yml").write_text(
+        yaml.safe_dump(resolved_config, allow_unicode=True, sort_keys=False), encoding="utf-8",
+    )
     write_json(directory / "run.json", {
         "config": config, "dataset": dataset, "folds": folds, "device": str(device),
         "data_root": str(data_root), "torch_version": str(torch.__version__), "code": code_revision(),
