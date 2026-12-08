@@ -33,6 +33,8 @@ python main.py --dataset Deng --fold 0
 
 默认参数在 [config.yml](config.yml)。直接执行 `python main.py` 会训练配置指定的数据集和全部折。可用 `--config path/to/config.yml` 指定配置，配置中的数据及输出目录相对于该文件。按药对在批内动态补齐，显存主要受最长药对影响，可调整 `training.batch_size`。
 
+指定 `--dataset Deng_metabolism` 可运行代谢四分类。该配置用 `source: Deng` 读取原有划分，在训练、验证和测试中按 `labels: [0, 8, 12, 38]` 筛选，再依次映射为 `0–3`。`num_classes` 与 `labels` 的长度一致。权重记录来源和映射，独立重评沿用它们。预测 CSV 的类别编号对应 `metrics.json` 中 `labels` 列表的位置。
+
 训练和重评在组建数据集前准备单分子缓存，默认保存在 `data/molecule_cache.pt`，自定义 `data_root` 时随数据目录移动。已有分子直接读取，新分子构图后合并写回。缓存只含分子输入，药对及标签仍从各划分的 CSV 读取。原子编码版本或 RDKit 版本改变时，会重建本次用到的分子。
 
 ```bash

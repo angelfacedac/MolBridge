@@ -5,6 +5,7 @@ output_root: runs
 device: auto
 datasets:
   Deng: {num_classes: 65, folds: [0, 1, 2, 3, 4], test_splits: [test]}
+  Deng_metabolism: {source: Deng, labels: [0, 8, 12, 38], num_classes: 4, folds: [0, 1, 2, 3, 4], test_splits: [test]}
   Ryu: {num_classes: 86, folds: [0, 1, 2, 3, 4], test_splits: [test]}
   inductive: {num_classes: 86, folds: [0, 1, 2], test_splits: [s1, s2]}
 

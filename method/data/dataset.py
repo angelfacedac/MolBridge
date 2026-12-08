@@ -21,12 +21,23 @@ class DrugPair(NamedTuple):
     label: int
 
 
-def read_pairs(path: str | Path, num_classes: int | None = None) -> list[DrugPair]:
-    """按 CSV 行序读取两侧 SMILES 和标签。"""
+def read_pairs(
+    path: str | Path, num_classes: int | None = None, *, labels: Sequence[int] | None = None,
+) -> list[DrugPair]:
+    """按 CSV 行序读取药对，可按指定的原始标签顺序筛选并重新编号。"""
     if num_classes is not None and num_classes < 1:
         raise ValueError("num_classes 必须大于零")
     # 单输出二分类同样接受 0 和 1 两个标签。
     label_count = 2 if num_classes == 1 else num_classes
+    label_map = None
+    if labels is not None:
+        if (not isinstance(labels, Sequence) or len(labels) < 2
+                or any(type(label) is not int or label < 0 for label in labels)
+                or len(set(labels)) != len(labels)):
+            raise ValueError("labels 至少需要两个互不重复的非负整数标签。")
+        if num_classes is not None and num_classes != len(labels):
+            raise ValueError("num_classes 必须与 labels 的长度一致。")
+        label_map = {label: index for index, label in enumerate(labels)}
     records = []
     with Path(path).open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
@@ -43,13 +54,17 @@ def read_pairs(path: str | Path, num_classes: int | None = None) -> list[DrugPai
                 label = int(row["label"])
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"{location} 标签必须是非负整数，实际为 {row['label']!r}") from exc
-            if label < 0 or (label_count is not None and label >= label_count):
+            if label < 0 or (label_map is None and label_count is not None and label >= label_count):
                 raise ValueError(f"{location} 标签 {label} 超出有效类别范围")
+            if label_map is not None:
+                if label not in label_map:
+                    continue
+                label = label_map[label]
             first = (row["smile_1"] or "").strip()
             second = (row["smile_2"] or "").strip()
             records.append(DrugPair(first, second, label))
     if not records:
-        raise ValueError(f"{path} 没有药对记录")
+        raise ValueError(f"{path} 没有药对记录" if label_map is None else f"{path} 没有符合 labels 的药对记录")
     return records
 
 
