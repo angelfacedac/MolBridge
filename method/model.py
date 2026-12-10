@@ -1,6 +1,4 @@
-"""MolBridge 的联合建图与多尺度图细化模型。"""
-
-import math
+"""MolBridge 的 motif 三专家传播与多尺度原子读出。"""
 
 import torch
 from torch import Tensor, nn
@@ -8,11 +6,12 @@ from torch import Tensor, nn
 from .data.molecule import ATOM_DIM
 from .data.motif import MotifPairBatch
 from .data.pair import DrugPairBatch
-from .motif_graph import MotifJointGraph
+from .expert_routing import MotifExpertRouting
+from .motif_graph import assemble_motif_graph
 
 
 def assemble_pair(pairs: DrugPairBatch) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """从紧凑批次直接生成 C24 的稠密输入，并返回真实原子的扁平索引。"""
+    """从紧凑药对批次生成稠密特征、化学键图、补位掩码和真实原子索引。"""
     lengths = pairs.pair_ptr.diff()
     batch_size, width = len(lengths), pairs.max_atoms
     atom_count, atom_dim = pairs.features.shape
@@ -33,7 +32,7 @@ def assemble_pair(pairs: DrugPairBatch) -> tuple[Tensor, Tensor, Tensor, Tensor]
 
 
 class GraphRefinementBlock(nn.Module):
-    """在同一张联合图上传递消息，再用前馈网络更新节点。"""
+    """用聚合后的消息更新原子和 motif 表示。"""
 
     def __init__(self, hidden_dim: int, ffn_dim: int, dropout: float):
         super().__init__()
@@ -47,17 +46,16 @@ class GraphRefinementBlock(nn.Module):
         )
         self.ffn_norm = nn.LayerNorm(hidden_dim)
 
-    def forward(self, atoms: Tensor, adjacency: Tensor, real_indices: Tensor | None = None) -> Tensor:
-        messages = adjacency @ atoms
-        atoms = self.message_norm(atoms + messages)
+    def forward(self, nodes: Tensor, messages: Tensor, real_indices: Tensor | None = None) -> Tensor:
+        nodes = self.message_norm(nodes + messages)
         if real_indices is None:
-            return self.ffn_norm(atoms + self.ffn(atoms))
+            return self.ffn_norm(nodes + self.ffn(nodes))
 
         # LayerNorm 和 FFN 都逐节点计算，补位行可跳过，传播前再恢复批次形状。
-        flat_atoms = atoms.flatten(0, 1)
-        real_atoms = flat_atoms.index_select(0, real_indices)
-        updated = self.ffn_norm(real_atoms + self.ffn(real_atoms))
-        return updated.new_zeros(flat_atoms.shape).index_copy_(0, real_indices, updated).view_as(atoms)
+        flat_nodes = nodes.flatten(0, 1)
+        real_nodes = flat_nodes.index_select(0, real_indices)
+        updated = self.ffn_norm(real_nodes + self.ffn(real_nodes))
+        return updated.new_zeros(flat_nodes.shape).index_copy_(0, real_indices, updated).view_as(nodes)
 
 
 class MolBridge(nn.Module):
@@ -73,35 +71,18 @@ class MolBridge(nn.Module):
         num_heads: int = 4,
         dropout: float = 0.1,
         classifier_dim: int = 256,
-        use_learned_graph: bool = True,
-        use_motif_graph: bool = False,
     ):
         super().__init__()
         if num_classes < 1 or num_layers < 1:
             raise ValueError("类别数和图细化层数必须大于零")
         if hidden_dim < 1 or num_heads < 1 or hidden_dim % num_heads != 0:
             raise ValueError("隐藏维度和头数须为正整数，且隐藏维度须能被头数整除")
-        if use_learned_graph and use_motif_graph:
-            raise ValueError("原子学习图和 motif 学习图只能启用一种")
-        self.use_learned_graph = use_learned_graph
         self.atom_encoder = nn.Sequential(
             nn.Linear(atom_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.ReLU(),
             nn.Dropout(dropout),
         )
-        # 两种设置都沿用 C24 的初始化顺序，使后续共享层在相同种子下初值一致。
-        edge_qk = nn.Linear(hidden_dim, 2 * hidden_dim)
-        # 原注意力对合并的 Q/K/V 权重做 Xavier 初始化，保留其中 Q、K 的取值范围。
-        bound = math.sqrt(6 / (hidden_dim + 3 * hidden_dim))
-        nn.init.uniform_(edge_qk.weight, -bound, bound)
-        nn.init.zeros_(edge_qk.bias)
-        if self.use_learned_graph:
-            self.head_shape = (num_heads, hidden_dim // num_heads)
-            self.edge_qk = edge_qk
-            self.edge_dropout = nn.Dropout(dropout)
-            # 各层共享同一张图，混合比例只用一个标量。
-            self.graph_mix_logit = nn.Parameter(torch.tensor(0.0))
         self.blocks = nn.ModuleList(
             GraphRefinementBlock(hidden_dim, ffn_dim, dropout) for _ in range(num_layers)
         )
@@ -112,59 +93,34 @@ class MolBridge(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(classifier_dim, num_classes),
         )
-        # 在共享模块之后初始化，另保留原训练批次使用的随机数状态。
-        self.motif_graph = None
-        if use_motif_graph:
-            with torch.random.fork_rng(devices=[]):
-                self.motif_graph = MotifJointGraph(hidden_dim, num_heads, dropout)
+        self.expert_routing = MotifExpertRouting(hidden_dim, num_heads, dropout)
 
-    def joint_adjacency(self, atoms: Tensor, bonds: Tensor, padding_mask: Tensor) -> Tensor:
-        """构造供所有图细化层共用的邻接矩阵。"""
-        if not self.use_learned_graph:
-            return bonds
-
-        # 在药对的全部有效原子上学习连边，再与含自环的化学键图混合。
-        # 保留原建图方式：打分器独立学习，原子编码器的梯度来自后续消息传递。
-        query, key = self.edge_qk(atoms.detach()).chunk(2, dim=-1)
-        # 每个头独立比较原子，形状为 [药对数, 头数, 原子数, 每头维度]。
-        query = query.unflatten(-1, self.head_shape).transpose(1, 2)
-        key = key.unflatten(-1, self.head_shape).transpose(1, 2)
-        scores = (query / math.sqrt(query.size(-1))) @ key.transpose(-2, -1)
-        scores = scores.masked_fill(padding_mask[:, None, None, :], float("-inf"))
-        # 对有效目标原子归一化，每个头单独做 dropout，再平均得到一张学习图。
-        per_head_weights = scores.softmax(dim=-1)
-        # 补位源原子的整行在 softmax 后清零，避免全 -inf 行产生 NaN。
-        per_head_weights = per_head_weights.masked_fill(padding_mask[:, None, :, None], 0)
-        per_head_weights = self.edge_dropout(per_head_weights)
-        edge_weights = per_head_weights.mean(dim=1)
-
-        mix = self.graph_mix_logit.sigmoid()
-        adjacency = (1 - mix) * bonds + mix * edge_weights
-        padded_edges = padding_mask.unsqueeze(1) | padding_mask.unsqueeze(2)
-        return adjacency.masked_fill(padded_edges, 0)
-
-    def forward(self, batch: DrugPairBatch | MotifPairBatch) -> Tensor:
-        """对一批药对建图、传播并分类，返回每个药对的类别分数。"""
-        atom_batch = batch.atoms if isinstance(batch, MotifPairBatch) else batch
-        atom_features, bonds, padding_mask, flat_atom = assemble_pair(atom_batch)
+    def forward(self, batch: MotifPairBatch) -> Tensor:
+        """同步更新原子和 motif，最后从真实原子读出药对分数。"""
+        atom_features, bonds, padding_mask, flat_atom = assemble_pair(batch.atoms)
         atoms = self.atom_encoder(atom_features)
-        if isinstance(batch, MotifPairBatch):
-            if self.motif_graph is None:
-                raise ValueError("输入包含 motif，但模型未启用 motif 图")
-            nodes, adjacency, real_indices = self.motif_graph(atoms, bonds, flat_atom, batch)
-        else:
-            if self.motif_graph is not None:
-                raise ValueError("启用 motif 图时，输入批次须包含 motif")
-            nodes = atoms
-            adjacency = self.joint_adjacency(atoms, bonds, padding_mask)
-            real_indices = flat_atom if len(flat_atom) < padding_mask.numel() else None
+        graph = assemble_motif_graph(batch)
+        batch_size, atom_width, hidden_dim = atoms.shape
+        motif_width = batch.max_motifs
+        motifs = atoms.new_zeros((batch_size, motif_width, hidden_dim))
 
-        # 读出同时使用初始特征与每一层的输出，保留不同传播深度的信息。
-        multiscale = nodes
+        # MGRM 在每个药对中先排列原子，再排列 motif。
+        joint_width = atom_width + motif_width
+        atom_indices = (flat_atom // atom_width) * joint_width + flat_atom % atom_width
+        motif_indices = (graph.flat_motif // motif_width) * joint_width + graph.flat_motif % motif_width + atom_width
+        real_indices = torch.cat((atom_indices, motif_indices))
+
+        multiscale = atoms
         for block in self.blocks:
-            nodes = block(nodes, adjacency, real_indices)
-            multiscale = multiscale + nodes
-        # motif 通过传播影响预测，读出沿用真实原子的多尺度求和。
-        atom_states = multiscale[:, :atoms.size(1)]
-        pair_features = atom_states.masked_fill(padding_mask.unsqueeze(-1), 0).sum(dim=1)
+            # 原子沿化学键收消息，也直接接收其所属 motif 的当前状态。
+            atom_messages = bonds @ atoms
+            owner_states = motifs.flatten(0, 1).index_select(0, graph.atom_owner)
+            atom_messages = atom_messages.flatten(0, 1).index_add(0, flat_atom, owner_states).view_as(atoms)
+            motif_messages = self.expert_routing(atoms, motifs, graph, flat_atom)
+
+            nodes = torch.cat((atoms, motifs), dim=1)
+            messages = torch.cat((atom_messages, motif_messages), dim=1)
+            atoms, motifs = block(nodes, messages, real_indices).split((atom_width, motif_width), dim=1)
+            multiscale = multiscale + atoms
+        pair_features = multiscale.masked_fill(padding_mask.unsqueeze(-1), 0).sum(dim=1)
         return self.classifier(pair_features)

@@ -15,7 +15,7 @@ import torch
 import yaml
 
 from main import main
-from method.data import collate_pairs, molecule_graph, read_pairs
+from method.data import collate_motif_pairs, molecule_motifs, read_pairs
 from method.model import MolBridge
 from method.train import learning_rate, train, train_epoch
 
@@ -61,20 +61,10 @@ class TrainingPipelineTest(unittest.TestCase):
             self.assertEqual(len(list((root / "artifacts").glob("*/config.yml"))), 2)
             self.assertEqual(yaml.safe_load(source.read_text(encoding="utf-8")), config)
 
-    def test_best_checkpoint_and_independent_evaluation(self):
-        """三轮含同分与退步，早停关闭，选中首个最佳权重并独立重评。"""
-        self._check_checkpoint_evaluation(use_learned_graph=True)
-
-    def test_bond_only_checkpoint_and_independent_evaluation(self):
-        self._check_checkpoint_evaluation(use_learned_graph=False)
-
-    def test_motif_checkpoint_and_independent_evaluation(self):
-        self._check_checkpoint_evaluation(use_learned_graph=False, use_motif_graph=True)
-
-    def test_metabolism_subset_trains_and_replays_all_graph_variants(self):
+    def test_metabolism_subset_trains_and_replays(self):
         config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yml").read_text())
         config.update(device="cpu")
-        config["model"].update(hidden_dim=8, classifier_dim=8, ffn_dim=16, num_layers=1, num_heads=2, dropout=0)
+        config["model"].update(hidden_dim=8, classifier_dim=8, ffn_dim=16, num_layers=1, dropout=0)
         config["training"].update(epochs=1, warmup_epochs=0, batch_size=4)
         raw_rows = [("CO", "N", 38), ("excluded", "invalid", 17), ("C", "CC", 0),
                     ("CCOCC", "CCCOCC", 8), ("CN", "O", 12)]
@@ -82,43 +72,41 @@ class TrainingPipelineTest(unittest.TestCase):
         self.addCleanup(torch.set_num_threads, torch.get_num_threads())
         torch.set_num_threads(1)
 
-        for learned, motif in ((True, False), (False, False), (False, True)):
-            with self.subTest(learned=learned, motif=motif), tempfile.TemporaryDirectory() as work:
-                root = Path(work)
-                fold = root / "data" / "Deng" / "0"
-                fold.mkdir(parents=True)
-                for split in ("train", "val", "test"):
-                    with (fold / f"{split}.csv").open("w", newline="", encoding="utf-8") as stream:
-                        writer = csv.writer(stream)
-                        writer.writerow(["smile_1", "smile_2", "label"])
-                        writer.writerows(raw_rows)
-                config["model"].update(use_learned_graph=learned, use_motif_graph=motif)
-                config_path = root / "config.yml"
-                config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
-                command = ["main.py", "--config", str(config_path), "--dataset", "Deng_metabolism", "--fold", "0"]
-                with patch.object(sys, "argv", command), redirect_stdout(io.StringIO()):
-                    main()
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            fold = root / "data" / "Deng" / "0"
+            fold.mkdir(parents=True)
+            for split in ("train", "val", "test"):
+                with (fold / f"{split}.csv").open("w", newline="", encoding="utf-8") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(["smile_1", "smile_2", "label"])
+                    writer.writerows(raw_rows)
+            config_path = root / "config.yml"
+            config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+            command = ["main.py", "--config", str(config_path), "--dataset", "Deng_metabolism", "--fold", "0"]
+            with patch.object(sys, "argv", command), redirect_stdout(io.StringIO()):
+                main()
 
-                output, = (root / "runs").glob("Deng_metabolism-*/fold-0")
-                checkpoint = torch.load(output / "best.pt", map_location="cpu", weights_only=True)
-                self.assertEqual((checkpoint["source"], checkpoint["labels"]), ("Deng", [0, 8, 12, 38]))
-                self.assertEqual(checkpoint["model_args"]["num_classes"], 4)
-                report = json.loads((output / "metrics.json").read_text(encoding="utf-8"))
-                self.assertEqual(report["labels"], [0, 8, 12, 38])
-                self.assertIsNotNone(report["scores"]["test"]["macro_aupr"])
-                test_rows = read_rows(output / "test_predictions.csv")
-                self.assertEqual([(r["smile_1"], r["smile_2"], int(r["label"])) for r in test_rows], expected)
-                self.assertEqual([col for col in test_rows[0] if col.startswith("prob_")],
-                                 ["prob_0", "prob_1", "prob_2", "prob_3"])
+            output, = (root / "runs").glob("Deng_metabolism-*/fold-0")
+            checkpoint = torch.load(output / "best.pt", map_location="cpu", weights_only=True)
+            self.assertEqual((checkpoint["source"], checkpoint["labels"]), ("Deng", [0, 8, 12, 38]))
+            self.assertEqual(checkpoint["model_args"]["num_classes"], 4)
+            report = json.loads((output / "metrics.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["labels"], [0, 8, 12, 38])
+            self.assertIsNotNone(report["scores"]["test"]["macro_aupr"])
+            test_rows = read_rows(output / "test_predictions.csv")
+            self.assertEqual([(r["smile_1"], r["smile_2"], int(r["label"])) for r in test_rows], expected)
+            self.assertEqual([col for col in test_rows[0] if col.startswith("prob_")],
+                             ["prob_0", "prob_1", "prob_2", "prob_3"])
 
-                # 重评只需要数据根目录，标签映射与数据集来源从权重读取。
-                config_path.write_text("data_root: data\ndevice: cpu\n", encoding="utf-8")
-                command = ["main.py", "--config", str(config_path), "--evaluate", str(output / "best.pt")]
-                with patch.object(sys, "argv", command), redirect_stdout(io.StringIO()):
-                    main()
-                replay, = output.glob("eval-*")
-                for name in ("metrics.json", "test_predictions.csv"):
-                    self.assertEqual((replay / name).read_bytes(), (output / name).read_bytes())
+            # 重评只需要数据根目录，标签映射与数据集来源从权重读取。
+            config_path.write_text("data_root: data\ndevice: cpu\n", encoding="utf-8")
+            command = ["main.py", "--config", str(config_path), "--evaluate", str(output / "best.pt")]
+            with patch.object(sys, "argv", command), redirect_stdout(io.StringIO()):
+                main()
+            replay, = output.glob("eval-*")
+            for name in ("metrics.json", "test_predictions.csv"):
+                self.assertEqual((replay / name).read_bytes(), (output / name).read_bytes())
 
     def test_label_subset_mapping_follows_config_order(self):
         with tempfile.TemporaryDirectory() as work:
@@ -132,10 +120,9 @@ class TrainingPipelineTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "没有符合 labels"):
                 read_pairs(path, 2, labels=[12, 13])
 
-    def _check_checkpoint_evaluation(self, *, use_learned_graph, use_motif_graph=False):
+    def test_best_checkpoint_and_independent_evaluation(self):
+        """三轮含同分与退步，早停关闭，选中首个最佳权重并独立重评。"""
         pairs = [("CO", "N", 0), ("C", "CC", 1), ("CN", "O", 0)]
-        if use_motif_graph:
-            pairs[0] = ("CCCOCC", "CCOCC", 0)
         splits = {
             "train": pairs,
             "val": [("O", "CCC", 0)],
@@ -148,8 +135,7 @@ class TrainingPipelineTest(unittest.TestCase):
             "data_root": "data", "output_root": "runs", "device": "cpu", "dataset": "tiny",
             "datasets": {"tiny": {"num_classes": 2, "folds": [0], "test_splits": test_splits}},
             "model": {"hidden_dim": 8, "classifier_dim": 8, "ffn_dim": 16,
-                      "num_layers": 2 if use_motif_graph else 1, "num_heads": 2, "dropout": 0,
-                      "use_learned_graph": use_learned_graph, "use_motif_graph": use_motif_graph},
+                      "num_layers": 2, "dropout": 0},
             "training": {"seed": 42, "batch_size": 2, "num_workers": 0, "lr": 0.001,
                          "weight_decay": 0, "clip_norm": 1.0, "epochs": 3, "warmup_epochs": 1, "patience": 0},
         }
@@ -190,10 +176,7 @@ class TrainingPipelineTest(unittest.TestCase):
 
             output, = (root / "runs").glob("*/fold-0")
             saved = torch.load(output / "best.pt", map_location="cpu", weights_only=True)
-            self.assertIs(saved["model_args"]["use_learned_graph"], use_learned_graph)
-            self.assertEqual("edge_qk.weight" in saved["weights"], use_learned_graph)
-            self.assertIs(saved["model_args"]["use_motif_graph"], use_motif_graph)
-            self.assertEqual("motif_graph.edge_qk.weight" in saved["weights"], use_motif_graph)
+            self.assertIn("expert_routing.router.weight", saved["weights"])
             history = read_rows(output / "history.csv")
             self.assertEqual([float(row["val_macro_f1"]) for row in history], [1.0, 1.0, 0.0])
             self.assertEqual(observed_learning_rates, [0.001, 0.001, 0.0])
@@ -202,10 +185,8 @@ class TrainingPipelineTest(unittest.TestCase):
             self.assertEqual(manifest["config"], config)
             report = json.loads((output / "metrics.json").read_text(encoding="utf-8"))
             self.assertEqual(report["epoch"], 1)
-            cache_name = "motif_cache.pt" if use_motif_graph else "molecule_cache.pt"
-            self.assertTrue((root / "data" / cache_name).is_file())
-            builder = "molecule_motifs" if use_motif_graph else "molecule_graph"
-            with patch(f"method.data.cache.{builder}", side_effect=AssertionError("重评应使用持久化缓存")):
+            self.assertTrue((root / "data" / "motif_cache.pt").is_file())
+            with patch("method.data.cache.molecule_motifs", side_effect=AssertionError("重评应使用持久化缓存")):
                 with patch.object(sys, "argv", [*command, "--evaluate", str(output / "best.pt")]), redirect_stdout(io.StringIO()):
                     main()
 
@@ -239,7 +220,7 @@ class TrainingStrategyTest(unittest.TestCase):
         })
         self.assertEqual(config["model"], {
             "hidden_dim": 256, "classifier_dim": 256, "ffn_dim": 2048,
-            "num_layers": 3, "num_heads": 4, "dropout": 0.1, "use_learned_graph": True, "use_motif_graph": False,
+            "num_layers": 3, "num_heads": 4, "dropout": 0.1,
         })
 
     def test_c24_learning_rate_and_short_runs(self):
@@ -258,13 +239,13 @@ class TrainingStrategyTest(unittest.TestCase):
         """对照原 C24 的逐批更新，验证裁剪位置、AdamW 权重和尾批。"""
         torch.manual_seed(42)
         model = MolBridge(2, hidden_dim=8, classifier_dim=8, ffn_dim=16,
-                          num_layers=1, num_heads=2, dropout=0.1)
+                          num_layers=1, dropout=0.1)
         reference = deepcopy(model)
-        samples = [(molecule_graph("CO"), molecule_graph("N"), 0),
-                   (molecule_graph("C"), molecule_graph("CC"), 1),
-                   (molecule_graph("CN"), molecule_graph("O"), 0)]
+        samples = [(molecule_motifs("CO"), molecule_motifs("N"), 0),
+                   (molecule_motifs("C"), molecule_motifs("CC"), 1),
+                   (molecule_motifs("CN"), molecule_motifs("O"), 0)]
         loader = torch.utils.data.DataLoader(samples, batch_size=2, shuffle=True,
-                                             collate_fn=collate_pairs)
+                                             collate_fn=collate_motif_pairs)
         optimizer = torch.optim.AdamW(model.parameters(), lr=0.005, weight_decay=0.01)
         expected_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.005, weight_decay=0.01)
         torch.manual_seed(17)
@@ -287,12 +268,12 @@ class TrainingStrategyTest(unittest.TestCase):
 
     def test_nonfinite_gradients_do_not_update_weights(self):
         model = MolBridge(2, hidden_dim=8, classifier_dim=8, ffn_dim=16,
-                          num_layers=1, num_heads=2, dropout=0)
+                          num_layers=1, dropout=0)
         with torch.no_grad():
             model.atom_encoder[0].weight.fill_(float("nan"))
         optimizer = torch.optim.AdamW(model.parameters(), lr=0.005)
         loader = torch.utils.data.DataLoader(
-            [(molecule_graph("CO"), molecule_graph("N"), 0)], collate_fn=collate_pairs)
+            [(molecule_motifs("CO"), molecule_motifs("N"), 0)], collate_fn=collate_motif_pairs)
         with patch.object(optimizer, "step") as step:
             with self.assertRaisesRegex(RuntimeError, "non-finite"):
                 train_epoch(model, loader, optimizer, "cpu", clip_norm=1.0)

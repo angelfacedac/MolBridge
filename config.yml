@@ -16,8 +16,6 @@ model:
   num_layers: 3
   num_heads: 4
   dropout: 0.1
-  use_learned_graph: true  # 原子级学习图。仅用化学键时关闭两个建图开关。
-  use_motif_graph: false  # OPT-001/1 开启此项，同时关闭 use_learned_graph。
 
 training:
   seed: 42
