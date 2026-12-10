@@ -96,10 +96,10 @@ def evaluate(model, loader, device, *, collect_probabilities=False):
     return metrics, predictions, probabilities
 
 
-def prepare_splits(data_root, folder, splits, num_classes, *, labels=None, with_motifs=False):
+def prepare_splits(data_root, folder, splits, num_classes, *, labels=None):
     records = {split: read_pairs(folder / f"{split}.csv", num_classes, labels=labels) for split in splits}
     smiles = (smiles for rows in records.values() for first, second, _ in rows for smiles in (first, second))
-    return records, prepare_molecule_cache(data_root, smiles, with_motifs=with_motifs)
+    return records, prepare_molecule_cache(data_root, smiles)
 
 
 def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
@@ -118,7 +118,7 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
     labels = saved.get("labels")
     model = MolBridge(**model_args)
     records, cache = prepare_splits(data_root, folder, saved["test_splits"], model_args["num_classes"],
-                                    labels=labels, with_motifs=model.motif_graph is not None)
+                                    labels=labels)
     model.load_state_dict(saved["weights"])
     model.to(device)
     if output_dir is None:
@@ -147,7 +147,7 @@ def train_fold(config, dataset, fold, data_root, directory, device):
     labels = spec.get("labels")
     folder = data_root / source / str(fold)
     records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"],
-                                    labels=labels, with_motifs=model_args.get("use_motif_graph", False))
+                                    labels=labels)
     train_loader = make_loader(records["train"], cache, settings, shuffle=True)
     valid_loader = make_loader(records["val"], cache, settings)
     model = MolBridge(**model_args).to(device)

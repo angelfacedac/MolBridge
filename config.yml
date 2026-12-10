@@ -14,11 +14,7 @@ model:
   classifier_dim: 256
   ffn_dim: 2048
   num_layers: 3
-  num_heads: 4
   dropout: 0.1
-  use_learned_graph: true  # 原子级学习图。仅用化学键时关闭以下三个开关。
-  use_motif_graph: false  # OPT-001/1 开启此项，同时关闭 use_learned_graph。
-  use_expert_routing: false  # OPT-002/1 开启此项，同时关闭原子级学习图和 motif 图。
 
 training:
   seed: 42

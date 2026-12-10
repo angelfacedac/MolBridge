@@ -6,6 +6,7 @@ from copy import deepcopy
 import torch
 
 from method.data import DrugPairBatch, collate_pairs, molecule_graph
+from method.expert_routing import drug_atom_masks
 from method.model import MolBridge, assemble_pair
 from method.train import batch_loss, evaluate
 
@@ -13,9 +14,7 @@ from method.train import batch_loss, evaluate
 class MolBridgeTests(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(19)
-        self.model_args = dict(num_classes=3, hidden_dim=8, ffn_dim=16, num_heads=2,
-                               num_layers=2, dropout=0.0, classifier_dim=8)
-        self.model = MolBridge(**self.model_args)
+        self.model = MolBridge(num_classes=3, hidden_dim=8, ffn_dim=16, num_layers=2, dropout=0.0, classifier_dim=8)
         self.pair = (molecule_graph("CO"), molecule_graph("N"), 2)
 
     def test_chemical_bonds_and_full_molecule(self):
@@ -110,10 +109,11 @@ class MolBridgeTests(unittest.TestCase):
 
         features, bonds, padding, _ = assemble_pair(pairs)
         atoms = reference.atom_encoder(features)
-        adjacency = reference.joint_adjacency(atoms, bonds, padding)
+        drug_masks = drug_atom_masks(pairs, padding)
         multiscale = atoms
-        for block in reference.blocks:
-            atoms = block(atoms, adjacency)
+        for step, block in enumerate(reference.blocks):
+            messages = reference.expert_routing(atoms, bonds, drug_masks, step)
+            atoms = block(atoms, messages)
             multiscale = multiscale + atoms
         expected = reference.classifier(multiscale.masked_fill(padding.unsqueeze(-1), 0).sum(dim=1))
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
@@ -125,50 +125,6 @@ class MolBridgeTests(unittest.TestCase):
             with self.subTest(parameter=name):
                 torch.testing.assert_close(parameter.grad, expected_parameter.grad, rtol=1e-5, atol=1e-6)
 
-    def test_qk_matches_multihead_attention_weights(self):
-        """相同 Q/K 参数下，对照 PyTorch 的多头边权，覆盖补位和训练时的 dropout。"""
-        reference = torch.nn.MultiheadAttention(8, 2, dropout=0.25, batch_first=True)
-        model = self.model
-        model.edge_dropout.p = reference.dropout
-        with torch.no_grad():
-            reference.in_proj_bias.normal_()
-            model.edge_qk.weight.copy_(reference.in_proj_weight[:16])
-            model.edge_qk.bias.copy_(reference.in_proj_bias[:16])
-
-        atoms = torch.randn(2, 5, 8, requires_grad=True)
-        graph_inputs = atoms.detach()
-        padding = torch.tensor([[False, False, True, True, True], [False] * 5])
-        bonds = torch.diag_embed((~padding).float())
-        padded_edges = padding.unsqueeze(1) | padding.unsqueeze(2)
-        upstream = torch.randn_like(bonds)
-        weights_before_dropout = []
-        hook = model.edge_dropout.register_forward_pre_hook(
-            lambda _module, inputs: weights_before_dropout.append(inputs[0].detach())
-        )
-        self.addCleanup(hook.remove)
-        for training in (False, True):
-            with self.subTest(training=training):
-                reference.train(training)
-                model.train(training)
-                torch.manual_seed(31)
-                _, weights = reference(graph_inputs, graph_inputs, graph_inputs, key_padding_mask=padding)
-                # 混合系数初始值为 0.5，补位行列都应为零。
-                expected = ((bonds + weights) / 2).masked_fill(padded_edges, 0)
-                torch.manual_seed(31)
-                actual = model.joint_adjacency(atoms, bonds, padding)
-                torch.testing.assert_close(actual, expected)
-                weights = weights_before_dropout[-1]
-                self.assertTrue(torch.isfinite(weights).all())
-                self.assertEqual(weights.masked_select(padding[:, None, :, None]).count_nonzero().item(), 0)
-
-                model.zero_grad()
-                reference.zero_grad()
-                actual.backward(upstream)
-                self.assertIsNone(atoms.grad)
-                expected.backward(upstream)
-                torch.testing.assert_close(model.edge_qk.weight.grad, reference.in_proj_weight.grad[:16])
-                torch.testing.assert_close(model.edge_qk.bias.grad, reference.in_proj_bias.grad[:16])
-
     def test_single_pair_training(self):
         """最后一个药对也参与训练，梯度能回到建图和原子编码。"""
         self.model.train()
@@ -179,49 +135,9 @@ class MolBridgeTests(unittest.TestCase):
         batch_loss(scores, labels).backward()
         for weight in (
             self.model.atom_encoder[0].weight,
-            self.model.graph_mix_logit,
+            self.model.expert_routing.router.weight,
             self.model.classifier[2].weight,
         ):
             self.assertIsNotNone(weight.grad)
             self.assertTrue(torch.isfinite(weight.grad).all())
             self.assertGreater(weight.grad.abs().sum().item(), 0)
-
-    def test_bond_only_uses_original_adjacency_in_each_layer(self):
-        """长短混批时，每层直接用带自环的化学键图，且共享模块照常反传。"""
-        model = MolBridge(**self.model_args, use_learned_graph=False)
-        samples = [self.pair, (molecule_graph("CCCO"), molecule_graph("CN"), 0)]
-        pairs, labels = collate_pairs(samples)
-        expected = torch.zeros((len(samples), pairs.max_atoms, pairs.max_atoms))
-        for index, (left, right, _) in enumerate(samples):
-            # 块对角图保留各分子的自环，跨分子位置与补位保持为零。
-            adjacency = torch.block_diag(left.bonds, right.bonds)
-            width = adjacency.size(0)
-            expected[index, :width, :width] = adjacency
-
-        adjacencies = []
-
-        def record_adjacency(_block, inputs):
-            adjacencies.append(inputs[1].detach().clone())
-
-        for block in model.blocks:
-            self.addCleanup(block.register_forward_pre_hook(record_adjacency).remove)
-
-        loss = batch_loss(model(pairs), labels)
-        self.assertTrue(torch.isfinite(loss))
-        loss.backward()
-        self.assertEqual(len(adjacencies), len(model.blocks))
-        for adjacency in adjacencies:
-            torch.testing.assert_close(adjacency, expected, rtol=0, atol=0)
-        for weight in (model.atom_encoder[0].weight, model.blocks[0].ffn[0].weight,
-                       model.classifier[-1].weight):
-            self.assertTrue(torch.isfinite(weight.grad).all())
-            self.assertGreater(weight.grad.abs().sum().item(), 0)
-
-    def test_bond_only_shares_initial_weights_with_c24(self):
-        torch.manual_seed(19)
-        model = MolBridge(**self.model_args, use_learned_graph=False)
-        full_weights, bond_only_weights = self.model.state_dict(), model.state_dict()
-        self.assertEqual(full_weights.keys() - bond_only_weights.keys(),
-                         {"edge_qk.weight", "edge_qk.bias", "graph_mix_logit"})
-        for name, weight in bond_only_weights.items():
-            torch.testing.assert_close(weight, full_weights[name], rtol=0, atol=0)

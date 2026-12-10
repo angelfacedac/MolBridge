@@ -25,7 +25,7 @@ class EvaluationDataTests(unittest.TestCase):
         self.fold = self.run / "fold-0"
         self.fold.mkdir(parents=True)
         self.checkpoint = self.fold / "best.pt"
-        args = dict(num_classes=2, hidden_dim=4, ffn_dim=8, num_layers=1, num_heads=1,
+        args = dict(num_classes=2, hidden_dim=4, ffn_dim=8, num_layers=1,
                     dropout=0.0, classifier_dim=4)
         torch.save(dict(weights=MolBridge(**args).state_dict(), model_args=args, epoch=2,
                         dataset="Fixture", fold=0, test_splits=["s1", "s2"], batch_size=4,
