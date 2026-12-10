@@ -71,6 +71,9 @@ class TrainingPipelineTest(unittest.TestCase):
     def test_motif_checkpoint_and_independent_evaluation(self):
         self._check_checkpoint_evaluation(use_learned_graph=False, use_motif_graph=True)
 
+    def test_expert_routing_checkpoint_and_independent_evaluation(self):
+        self._check_checkpoint_evaluation(use_learned_graph=False, use_expert_routing=True)
+
     def test_metabolism_subset_trains_and_replays_all_graph_variants(self):
         config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yml").read_text())
         config.update(device="cpu")
@@ -82,8 +85,9 @@ class TrainingPipelineTest(unittest.TestCase):
         self.addCleanup(torch.set_num_threads, torch.get_num_threads())
         torch.set_num_threads(1)
 
-        for learned, motif in ((True, False), (False, False), (False, True)):
-            with self.subTest(learned=learned, motif=motif), tempfile.TemporaryDirectory() as work:
+        variants = [(True, False, False), (False, False, False), (False, True, False), (False, False, True)]
+        for learned, motif, experts in variants:
+            with self.subTest(learned=learned, motif=motif, experts=experts), tempfile.TemporaryDirectory() as work:
                 root = Path(work)
                 fold = root / "data" / "Deng" / "0"
                 fold.mkdir(parents=True)
@@ -92,7 +96,7 @@ class TrainingPipelineTest(unittest.TestCase):
                         writer = csv.writer(stream)
                         writer.writerow(["smile_1", "smile_2", "label"])
                         writer.writerows(raw_rows)
-                config["model"].update(use_learned_graph=learned, use_motif_graph=motif)
+                config["model"].update(use_learned_graph=learned, use_motif_graph=motif, use_expert_routing=experts)
                 config_path = root / "config.yml"
                 config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
                 command = ["main.py", "--config", str(config_path), "--dataset", "Deng_metabolism", "--fold", "0"]
@@ -132,7 +136,7 @@ class TrainingPipelineTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "没有符合 labels"):
                 read_pairs(path, 2, labels=[12, 13])
 
-    def _check_checkpoint_evaluation(self, *, use_learned_graph, use_motif_graph=False):
+    def _check_checkpoint_evaluation(self, *, use_learned_graph, use_motif_graph=False, use_expert_routing=False):
         pairs = [("CO", "N", 0), ("C", "CC", 1), ("CN", "O", 0)]
         if use_motif_graph:
             pairs[0] = ("CCCOCC", "CCOCC", 0)
@@ -148,11 +152,13 @@ class TrainingPipelineTest(unittest.TestCase):
             "data_root": "data", "output_root": "runs", "device": "cpu", "dataset": "tiny",
             "datasets": {"tiny": {"num_classes": 2, "folds": [0], "test_splits": test_splits}},
             "model": {"hidden_dim": 8, "classifier_dim": 8, "ffn_dim": 16,
-                      "num_layers": 2 if use_motif_graph else 1, "num_heads": 2, "dropout": 0,
+                      "num_layers": 2 if (use_motif_graph or use_expert_routing) else 1, "num_heads": 2, "dropout": 0,
                       "use_learned_graph": use_learned_graph, "use_motif_graph": use_motif_graph},
             "training": {"seed": 42, "batch_size": 2, "num_workers": 0, "lr": 0.001,
                          "weight_decay": 0, "clip_norm": 1.0, "epochs": 3, "warmup_epochs": 1, "patience": 0},
         }
+        if use_expert_routing:
+            config["model"]["use_expert_routing"] = True
         epoch_classes = iter([0, 0, 1])
         observed_learning_rates = []
 
@@ -194,6 +200,8 @@ class TrainingPipelineTest(unittest.TestCase):
             self.assertEqual("edge_qk.weight" in saved["weights"], use_learned_graph)
             self.assertIs(saved["model_args"]["use_motif_graph"], use_motif_graph)
             self.assertEqual("motif_graph.edge_qk.weight" in saved["weights"], use_motif_graph)
+            self.assertIs(saved["model_args"].get("use_expert_routing", False), use_expert_routing)
+            self.assertEqual("expert_routing.router.weight" in saved["weights"], use_expert_routing)
             history = read_rows(output / "history.csv")
             self.assertEqual([float(row["val_macro_f1"]) for row in history], [1.0, 1.0, 0.0])
             self.assertEqual(observed_learning_rates, [0.001, 0.001, 0.0])
@@ -240,6 +248,7 @@ class TrainingStrategyTest(unittest.TestCase):
         self.assertEqual(config["model"], {
             "hidden_dim": 256, "classifier_dim": 256, "ffn_dim": 2048,
             "num_layers": 3, "num_heads": 4, "dropout": 0.1, "use_learned_graph": True, "use_motif_graph": False,
+            "use_expert_routing": False,
         })
 
     def test_c24_learning_rate_and_short_runs(self):

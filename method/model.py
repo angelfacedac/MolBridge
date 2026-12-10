@@ -8,6 +8,7 @@ from torch import Tensor, nn
 from .data.molecule import ATOM_DIM
 from .data.motif import MotifPairBatch
 from .data.pair import DrugPairBatch
+from .expert_routing import ExpertRouting, drug_atom_masks
 from .motif_graph import MotifJointGraph
 
 
@@ -48,7 +49,10 @@ class GraphRefinementBlock(nn.Module):
         self.ffn_norm = nn.LayerNorm(hidden_dim)
 
     def forward(self, atoms: Tensor, adjacency: Tensor, real_indices: Tensor | None = None) -> Tensor:
-        messages = adjacency @ atoms
+        return self.update(atoms, adjacency @ atoms, real_indices)
+
+    def update(self, atoms: Tensor, messages: Tensor, real_indices: Tensor | None = None) -> Tensor:
+        """用聚合后的消息更新节点，所有变体沿用相同的残差和前馈层。"""
         atoms = self.message_norm(atoms + messages)
         if real_indices is None:
             return self.ffn_norm(atoms + self.ffn(atoms))
@@ -75,14 +79,15 @@ class MolBridge(nn.Module):
         classifier_dim: int = 256,
         use_learned_graph: bool = True,
         use_motif_graph: bool = False,
+        use_expert_routing: bool = False,
     ):
         super().__init__()
         if num_classes < 1 or num_layers < 1:
             raise ValueError("类别数和图细化层数必须大于零")
         if hidden_dim < 1 or num_heads < 1 or hidden_dim % num_heads != 0:
             raise ValueError("隐藏维度和头数须为正整数，且隐藏维度须能被头数整除")
-        if use_learned_graph and use_motif_graph:
-            raise ValueError("原子学习图和 motif 学习图只能启用一种")
+        if sum((use_learned_graph, use_motif_graph, use_expert_routing)) > 1:
+            raise ValueError("原子学习图、motif 图和双专家路由只能启用一种")
         self.use_learned_graph = use_learned_graph
         self.atom_encoder = nn.Sequential(
             nn.Linear(atom_dim, hidden_dim),
@@ -117,6 +122,10 @@ class MolBridge(nn.Module):
         if use_motif_graph:
             with torch.random.fork_rng(devices=[]):
                 self.motif_graph = MotifJointGraph(hidden_dim, num_heads, dropout)
+        self.expert_routing = None
+        if use_expert_routing:
+            with torch.random.fork_rng(devices=[]):
+                self.expert_routing = ExpertRouting(hidden_dim, num_layers)
 
     def joint_adjacency(self, atoms: Tensor, bonds: Tensor, padding_mask: Tensor) -> Tensor:
         """构造供所有图细化层共用的邻接矩阵。"""
@@ -161,8 +170,13 @@ class MolBridge(nn.Module):
 
         # 读出同时使用初始特征与每一层的输出，保留不同传播深度的信息。
         multiscale = nodes
-        for block in self.blocks:
-            nodes = block(nodes, adjacency, real_indices)
+        drug_masks = None if self.expert_routing is None else drug_atom_masks(atom_batch, padding_mask)
+        for step, block in enumerate(self.blocks):
+            if self.expert_routing is None:
+                nodes = block(nodes, adjacency, real_indices)
+            else:
+                messages = self.expert_routing(nodes, bonds, drug_masks, step)
+                nodes = block.update(nodes, messages, real_indices)
             multiscale = multiscale + nodes
         # motif 通过传播影响预测，读出沿用真实原子的多尺度求和。
         atom_states = multiscale[:, :atoms.size(1)]
