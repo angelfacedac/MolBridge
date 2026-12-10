@@ -16,12 +16,20 @@ def drug_atom_masks(batch: DrugPairBatch, padding_mask: Tensor) -> Tensor:
 
 
 class ExpertRouting(nn.Module):
-    """两个专家和一个路由器，供所有图细化层共享。"""
+    """两个非线性专家和一个路由器，供所有图细化层共享。"""
 
     def __init__(self, hidden_dim: int, num_layers: int):
         super().__init__()
-        self.bond_expert = nn.Linear(hidden_dim, hidden_dim, bias=False)
-        self.cross_expert = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.bond_expert = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+        self.cross_expert = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
         self.router = nn.Linear(hidden_dim + num_layers, 2)
         self.register_buffer("round_codes", torch.eye(num_layers), persistent=False)
 
@@ -33,7 +41,7 @@ class ExpertRouting(nn.Module):
     def forward(self, atoms: Tensor, bonds: Tensor, drug_masks: Tensor, step: int) -> Tensor:
         bond_messages = bonds @ self.bond_expert(atoms)
 
-        # 每个原子的跨药邻居是同一组对侧原子。对两侧分别聚合，再把均值发给对侧。
+        # 非线性专家先逐原子计算，再对两侧分别取均值并发给对侧。
         members = drug_masks.to(dtype=atoms.dtype)
         mean_weights = members / members.sum(dim=-1, keepdim=True).clamp_min(1)
         side_means = mean_weights @ self.cross_expert(atoms)
