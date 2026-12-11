@@ -1,227 +1,151 @@
-"""覆盖联合图的构造、填充和单样本训练。可用 unittest discover -s tests 运行。"""
+"""验证两种跨药传播的原子组装、数值和传播路径。"""
 
+import math
 import unittest
-from copy import deepcopy
+from unittest.mock import patch
 
 import torch
 
 from method.data import DrugPairBatch, collate_pairs, molecule_graph
-from method.model import MolBridge, assemble_pair
-from method.train import batch_loss, evaluate
+from method.model import MolBridge, assemble_drugs
+from method.train import batch_loss
 
 
 class MolBridgeTests(unittest.TestCase):
     def setUp(self):
-        torch.manual_seed(19)
-        self.model_args = dict(num_classes=3, hidden_dim=8, ffn_dim=16, num_heads=2,
-                               num_layers=2, dropout=0.0, classifier_dim=8)
-        self.model = MolBridge(**self.model_args)
+        self.args = dict(num_classes=3, hidden_dim=8, ffn_dim=16, classifier_dim=8, dropout=0.0)
         self.pair = (molecule_graph("CO"), molecule_graph("N"), 2)
 
-    def test_chemical_bonds_and_full_molecule(self):
-        """一个含 60 个原子的分子应完整保留，药物之间的化学键块应为零。"""
-        long_pair = (molecule_graph("C" * 60), molecule_graph("O"), 0)
-        pairs, labels = collate_pairs([self.pair, long_pair])
-        features, bonds, padding, flat_atom = assemble_pair(pairs)
-
-        self.assertEqual(features.shape, (2, 61, 75))
-        self.assertEqual((~padding).sum(1).tolist(), [3, 61])
-        self.assertEqual(labels.tolist(), [2, 0])
-        torch.testing.assert_close(flat_atom, (~padding).flatten().nonzero(as_tuple=True)[0])
-        torch.testing.assert_close(bonds[0, :3, :3], torch.tensor(
-            [[1., 1., 0.], [1., 1., 0.], [0., 0., 1.]]
-        ))
-        torch.testing.assert_close(bonds.diagonal(dim1=1, dim2=2), (~padding).float())
-        self.assertEqual(bonds[1, :60, 60].count_nonzero().item(), 0)
-        self.assertEqual(bonds[1, 60, :60].count_nonzero().item(), 0)
-
-    def test_drug_columns_and_pair_alignment(self):
-        """左右最长分子来自不同行时，仍须按行配对并紧凑排列。"""
-        small, large = molecule_graph("N"), molecule_graph("CCCO")
-        pairs, labels = collate_pairs([(small, large, 1), (large, small, 2)])
-        self.assertEqual(pairs.pair_ptr.tolist(), [0, 5, 10])
-        self.assertEqual(pairs.split, (1, 9))
-        self.assertEqual(labels.tolist(), [1, 2])
-        features, bonds, padding, _ = assemble_pair(pairs)
-        self.assertEqual(features.shape, (2, 5, 75))
-        self.assertFalse(padding.any())
-        for i, (left, right) in enumerate([(small, large), (large, small)]):
-            torch.testing.assert_close(features[i], torch.cat([left.features, right.features]))
-            torch.testing.assert_close(bonds[i], torch.block_diag(left.bonds, right.bonds))
-
-    def test_batched_assembly_matches_individual_pairs(self):
-        """单药对与混合长短的批次都应保留原子顺序、键权重和全部补位。"""
-        short = molecule_graph("N")
-        long = molecule_graph("CCCCO")
-        weighted = long._replace(bonds=long.bonds * torch.arange(1, 6)[:, None])
-        batches = [[(weighted, short, 0)],
-                   [(short, weighted, 0), (long, short, 1), (short, short, 2)]]
-        for samples in batches:
-            with self.subTest(batch_size=len(samples)):
-                pairs, _ = collate_pairs(samples)
-                features, bonds, padding, _ = assemble_pair(pairs)
-                width = max(len(left.features) + len(right.features) for left, right, _ in samples)
-                self.assertEqual(features.shape[:2], (len(samples), width))
-                original = [graph for left, right, _ in samples for graph in (left, right)]
-                torch.testing.assert_close(pairs.features, torch.cat([graph.features for graph in original]))
-                self.assertEqual(pairs.bond_index.size(1), sum(graph.bonds.count_nonzero().item() for graph in original))
-                for index, (left, right, _) in enumerate(samples):
-                    atoms = torch.cat([left.features, right.features])
-                    adjacency = torch.block_diag(left.bonds, right.bonds)
-                    missing = width - len(atoms)
-                    torch.testing.assert_close(features[index], torch.nn.functional.pad(atoms, (0, 0, 0, missing)),
-                                               rtol=0, atol=0)
-                    torch.testing.assert_close(bonds[index], torch.nn.functional.pad(adjacency, (0, missing, 0, missing)),
-                                               rtol=0, atol=0)
-                    torch.testing.assert_close(padding[index], torch.arange(width) >= len(atoms))
-
-    def test_other_pair_padding_does_not_change_prediction(self):
-        """同一对药单独评估或和更长的药对一起评估，分数应一致。"""
-        self.model.eval()
-        alone = collate_pairs([self.pair])
-        mixed = collate_pairs([self.pair, (molecule_graph("CCCO"), molecule_graph("CN"), 0)])
-        left, right, _ = self.pair
-        single = DrugPairBatch.from_pairs([(left, right)])
-        with torch.inference_mode():
-            scores = self.model(single)
-            torch.testing.assert_close(scores, self.model(alone[0]))
-            padded_scores = self.model(mixed[0])
-            torch.testing.assert_close(scores[0], padded_scores[0], rtol=1e-5, atol=1e-5)
-            _, predictions, _ = evaluate(self.model, [alone], "cpu")
-        self.assertEqual(predictions, scores.argmax(1).tolist())
-
-    def test_compact_ffn_matches_dense_predictions_and_gradients(self):
-        """长度不同的药对只把真实原子送入各层 FFN，输出和梯度对照原始计算。"""
-        model = self.model.eval()
-        reference = deepcopy(model)
-        pairs, labels = collate_pairs([
-            self.pair, (molecule_graph("CCCCO"), molecule_graph("CN"), 0),
-            (molecule_graph("N"), molecule_graph("CCO"), 1),
-        ])
-        shapes = []
-
-        def record_shape(_module, inputs):
-            shapes.append(tuple(inputs[0].shape))
-
-        for block in model.blocks:
-            self.addCleanup(block.ffn.register_forward_pre_hook(record_shape).remove)
-        actual = model(pairs)
-        self.assertEqual(shapes, [(14, 8)] * len(model.blocks))
-
-        features, bonds, padding, _ = assemble_pair(pairs)
-        atoms = reference.atom_encoder(features)
-        adjacency = reference.joint_adjacency(atoms, bonds, padding)
-        multiscale = atoms
-        for block in reference.blocks:
-            atoms = block(atoms, adjacency)
-            multiscale = multiscale + atoms
-        expected = reference.classifier(multiscale.masked_fill(padding.unsqueeze(-1), 0).sum(dim=1))
-        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
-        self.assertEqual(actual.argmax(1).tolist(), expected.argmax(1).tolist())
-
-        batch_loss(actual, labels).backward()
-        batch_loss(expected, labels).backward()
-        for (name, parameter), expected_parameter in zip(model.named_parameters(), reference.parameters()):
-            with self.subTest(parameter=name):
-                torch.testing.assert_close(parameter.grad, expected_parameter.grad, rtol=1e-5, atol=1e-6)
-
-    def test_qk_matches_multihead_attention_weights(self):
-        """相同 Q/K 参数下，对照 PyTorch 的多头边权，覆盖补位和训练时的 dropout。"""
-        reference = torch.nn.MultiheadAttention(8, 2, dropout=0.25, batch_first=True)
-        model = self.model
-        model.edge_dropout.p = reference.dropout
-        with torch.no_grad():
-            reference.in_proj_bias.normal_()
-            model.edge_qk.weight.copy_(reference.in_proj_weight[:16])
-            model.edge_qk.bias.copy_(reference.in_proj_bias[:16])
-
-        atoms = torch.randn(2, 5, 8, requires_grad=True)
-        graph_inputs = atoms.detach()
-        padding = torch.tensor([[False, False, True, True, True], [False] * 5])
-        bonds = torch.diag_embed((~padding).float())
-        padded_edges = padding.unsqueeze(1) | padding.unsqueeze(2)
-        upstream = torch.randn_like(bonds)
-        weights_before_dropout = []
-        hook = model.edge_dropout.register_forward_pre_hook(
-            lambda _module, inputs: weights_before_dropout.append(inputs[0].detach())
-        )
-        self.addCleanup(hook.remove)
-        for training in (False, True):
-            with self.subTest(training=training):
-                reference.train(training)
-                model.train(training)
-                torch.manual_seed(31)
-                _, weights = reference(graph_inputs, graph_inputs, graph_inputs, key_padding_mask=padding)
-                # 混合系数初始值为 0.5，补位行列都应为零。
-                expected = ((bonds + weights) / 2).masked_fill(padded_edges, 0)
-                torch.manual_seed(31)
-                actual = model.joint_adjacency(atoms, bonds, padding)
-                torch.testing.assert_close(actual, expected)
-                weights = weights_before_dropout[-1]
-                self.assertTrue(torch.isfinite(weights).all())
-                self.assertEqual(weights.masked_select(padding[:, None, :, None]).count_nonzero().item(), 0)
-
-                model.zero_grad()
-                reference.zero_grad()
-                actual.backward(upstream)
-                self.assertIsNone(atoms.grad)
-                expected.backward(upstream)
-                torch.testing.assert_close(model.edge_qk.weight.grad, reference.in_proj_weight.grad[:16])
-                torch.testing.assert_close(model.edge_qk.bias.grad, reference.in_proj_bias.grad[:16])
-
-    def test_single_pair_training(self):
-        """最后一个药对也参与训练，梯度能回到建图和原子编码。"""
-        self.model.train()
-        self.assertIsInstance(self.model.classifier[2], torch.nn.LayerNorm)
-        pairs, labels = collate_pairs([self.pair])
-        scores = self.model(pairs)
-        self.assertEqual(scores.shape, (1, 3))
-        batch_loss(scores, labels).backward()
-        for weight in (
-            self.model.atom_encoder[0].weight,
-            self.model.graph_mix_logit,
-            self.model.classifier[2].weight,
-        ):
-            self.assertIsNotNone(weight.grad)
-            self.assertTrue(torch.isfinite(weight.grad).all())
-            self.assertGreater(weight.grad.abs().sum().item(), 0)
-
-    def test_bond_only_uses_original_adjacency_in_each_layer(self):
-        """长短混批时，每层直接用带自环的化学键图，且共享模块照常反传。"""
-        model = MolBridge(**self.model_args, use_learned_graph=False)
-        samples = [self.pair, (molecule_graph("CCCO"), molecule_graph("CN"), 0)]
-        pairs, labels = collate_pairs(samples)
-        expected = torch.zeros((len(samples), pairs.max_atoms, pairs.max_atoms))
-        for index, (left, right, _) in enumerate(samples):
-            # 块对角图保留各分子的自环，跨分子位置与补位保持为零。
-            adjacency = torch.block_diag(left.bonds, right.bonds)
-            width = adjacency.size(0)
-            expected[index, :width, :width] = adjacency
-
-        adjacencies = []
-
-        def record_adjacency(_block, inputs):
-            adjacencies.append(inputs[1].detach().clone())
-
-        for block in model.blocks:
-            self.addCleanup(block.register_forward_pre_hook(record_adjacency).remove)
-
-        loss = batch_loss(model(pairs), labels)
-        self.assertTrue(torch.isfinite(loss))
-        loss.backward()
-        self.assertEqual(len(adjacencies), len(model.blocks))
-        for adjacency in adjacencies:
-            torch.testing.assert_close(adjacency, expected, rtol=0, atol=0)
-        for weight in (model.atom_encoder[0].weight, model.blocks[0].ffn[0].weight,
-                       model.classifier[-1].weight):
-            self.assertTrue(torch.isfinite(weight.grad).all())
-            self.assertGreater(weight.grad.abs().sum().item(), 0)
-
-    def test_bond_only_shares_initial_weights_with_c24(self):
+    def model(self, mode):
         torch.manual_seed(19)
-        model = MolBridge(**self.model_args, use_learned_graph=False)
-        full_weights, bond_only_weights = self.model.state_dict(), model.state_dict()
-        self.assertEqual(full_weights.keys() - bond_only_weights.keys(),
-                         {"edge_qk.weight", "edge_qk.bias", "graph_mix_logit"})
-        for name, weight in bond_only_weights.items():
-            torch.testing.assert_close(weight, full_weights[name], rtol=0, atol=0)
+        return MolBridge(**self.args, cross_propagation=mode)
+
+    def test_two_drug_batches_keep_full_graphs_and_weights(self):
+        short = molecule_graph("N")
+        long = molecule_graph("C" * 60)
+        weighted = long._replace(bonds=long.bonds * torch.arange(1, 61)[:, None])
+        samples = [(weighted, short, 0), (short, weighted, 1), self.pair]
+        batch, labels = collate_pairs(samples)
+        self.assertEqual(labels.tolist(), [0, 1, 2])
+        for side, drug in enumerate(assemble_drugs(batch)):
+            self.assertEqual(drug.features.shape, (3, 60, 75))
+            torch.testing.assert_close(drug.real_indices, (~drug.padding_mask).flatten().nonzero(as_tuple=True)[0])
+            for index, sample in enumerate(samples):
+                graph = sample[side]
+                padding = 60 - len(graph.features)
+                torch.testing.assert_close(drug.features[index], torch.nn.functional.pad(graph.features, (0, 0, 0, padding)))
+                torch.testing.assert_close(drug.bonds[index], torch.nn.functional.pad(graph.bonds, (0, padding, 0, padding)))
+                torch.testing.assert_close(drug.padding_mask[index], torch.arange(60) >= len(graph.features))
+
+    def test_padding_and_drug_order_leave_scores_equal(self):
+        other = (molecule_graph("CCCO"), molecule_graph("CN"), 0)
+        alone, _ = collate_pairs([self.pair])
+        mixed, _ = collate_pairs([self.pair, other])
+        swapped = DrugPairBatch.from_pairs([(self.pair[1], self.pair[0])])
+        for mode in ("independent", "joint"):
+            with self.subTest(mode=mode), torch.inference_mode():
+                model = self.model(mode).eval()
+                expected = model(alone)
+                torch.testing.assert_close(expected, model(mixed)[:1])
+                torch.testing.assert_close(expected, model(swapped))
+
+    def test_cross_attention_matches_a_hand_calculation(self):
+        model = MolBridge(2, hidden_dim=2, num_layers=1)
+        with torch.no_grad():
+            for projection in (model.query, model.key):
+                projection.weight.copy_(torch.eye(2))
+                projection.bias.zero_()
+        receivers = torch.tensor([[[1., 0.], [0., 1.]], [[1., 0.], [0., 1.]]])
+        senders = torch.tensor([[[1., 0.], [0., 2.], [1024., 1024.]],
+                                [[1., 0.], [0., 2.], [1024., 1024.]]])
+        padding = torch.tensor([[False, False, True], [True, True, True]])
+        actual = model.cross_messages(receivers, senders, padding)
+        w1 = math.exp(1 / math.sqrt(2))
+        w2 = math.exp(2 / math.sqrt(2))
+        expected = torch.tensor([[[w1 / (w1 + 1), 2 / (w1 + 1)], [1 / (1 + w2), 2 * w2 / (1 + w2)]],
+                                 [[0., 0.], [0., 0.]]])
+        torch.testing.assert_close(actual, expected)
+
+    def test_matched_initialization_and_sender_states_by_round(self):
+        independent = self.model("independent").eval()
+        joint = self.model("joint").eval()
+        self.assertEqual(independent.state_dict().keys(), joint.state_dict().keys())
+        for name, value in independent.state_dict().items():
+            torch.testing.assert_close(value, joint.state_dict()[name], rtol=0, atol=0)
+
+        batch, _ = collate_pairs([self.pair, (molecule_graph("CCC"), molecule_graph("CN"), 0)])
+        left, right = assemble_drugs(batch)
+        with torch.inference_mode():
+            left_input = joint.atom_encoder(left.features)
+            right_input = joint.atom_encoder(right.features)
+            left_bond_only = joint.blocks[0](left_input, left.bonds @ left_input, left.real_indices)
+            right_bond_only = joint.blocks[0](right_input, right.bonds @ right_input, right.real_indices)
+            left_joined = joint.blocks[0](
+                left_input, left.bonds @ left_input + joint.cross_messages(left_input, right_input, right.padding_mask),
+                left.real_indices,
+            )
+            right_joined = joint.blocks[0](
+                right_input, right.bonds @ right_input + joint.cross_messages(right_input, left_input, left.padding_mask),
+                right.real_indices,
+            )
+            with patch.object(independent, "cross_messages", wraps=independent.cross_messages) as one_way:
+                independent(batch)
+            with patch.object(joint, "cross_messages", wraps=joint.cross_messages) as two_way:
+                joint(batch)
+        self.assertEqual(one_way.call_count, 6)
+        self.assertEqual(two_way.call_count, 6)
+
+        # 独立版先跑完整的左分支，再跑右分支。联合版每轮读取两边的轮初状态。
+        for independent_index, joint_index in ((0, 0), (3, 1)):
+            for a, b in zip(one_way.call_args_list[independent_index].args,
+                            two_way.call_args_list[joint_index].args, strict=True):
+                torch.testing.assert_close(a, b, rtol=0, atol=0)
+        torch.testing.assert_close(one_way.call_args_list[1].args[1], right_bond_only)
+        torch.testing.assert_close(one_way.call_args_list[4].args[1], left_bond_only)
+        torch.testing.assert_close(two_way.call_args_list[1].args[1], left_input)
+        torch.testing.assert_close(two_way.call_args_list[2].args[0], left_joined)
+        torch.testing.assert_close(two_way.call_args_list[2].args[1], right_joined)
+        torch.testing.assert_close(two_way.call_args_list[3].args[1], left_joined)
+
+        # 把模型缩到一轮后，两种模式的实际预测完全一致。
+        independent.blocks = independent.blocks[:1]
+        joint.blocks = joint.blocks[:1]
+        with torch.inference_mode():
+            torch.testing.assert_close(independent(batch), joint(batch), rtol=0, atol=0)
+
+    def test_two_hop_return_requires_joint_states(self):
+        batch = DrugPairBatch.from_pairs([(molecule_graph("C.C"), molecule_graph("N"))])
+        left, right = assemble_drugs(batch)
+        model = self.model("independent").eval()
+        model.blocks = model.blocks[:2]
+        with torch.inference_mode():
+            torch.manual_seed(42)
+            left_atoms = torch.randn(1, 2, 8)
+            right_atoms = torch.randn(1, 1, 8)
+            changed = left_atoms.clone()
+            changed[0, 0, 0] += 5
+            pure_right = model._bond_states(right, right_atoms)
+            independent = model._directed_readout(left, left_atoms, right, pure_right)
+            independent_changed = model._directed_readout(left, changed, right, pure_right)
+            joint, _ = model._joint_readout(left, left_atoms, right, right_atoms)
+            joint_changed, _ = model._joint_readout(left, changed, right, right_atoms)
+        torch.testing.assert_close(independent[:, 1], independent_changed[:, 1], rtol=0, atol=0)
+        self.assertGreater((joint[:, 1] - joint_changed[:, 1]).abs().max().item(), 1e-4)
+
+    def test_both_modes_support_gradients_and_single_pair_training(self):
+        batch, labels = collate_pairs([self.pair])
+        for mode in ("independent", "joint"):
+            with self.subTest(mode=mode):
+                model = self.model(mode)
+                scores = model(batch)
+                self.assertEqual(scores.shape, (1, 3))
+                batch_loss(scores, labels).backward()
+                for weight in (model.atom_encoder[0].weight, model.query.weight, model.key.weight,
+                               *(block.ffn[0].weight for block in model.blocks), model.classifier[-1].weight):
+                    self.assertIsNotNone(weight.grad)
+                    self.assertTrue(torch.isfinite(weight.grad).all())
+                    self.assertGreater(weight.grad.abs().sum().item(), 0)
+
+    def test_invalid_propagation_mode_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "cross_propagation"):
+            MolBridge(**self.args, cross_propagation="other")

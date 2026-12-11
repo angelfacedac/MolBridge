@@ -5,6 +5,7 @@ output_root: runs
 device: auto
 datasets:
   Deng: {num_classes: 65, folds: [0, 1, 2, 3, 4], test_splits: [test]}
+  Deng_metabolism: {source: Deng, labels: [0, 8, 12, 38], num_classes: 4, folds: [0, 1, 2, 3, 4], test_splits: [test]}
   Ryu: {num_classes: 86, folds: [0, 1, 2, 3, 4], test_splits: [test]}
   inductive: {num_classes: 86, folds: [0, 1, 2], test_splits: [s1, s2]}
 
@@ -13,9 +14,8 @@ model:
   classifier_dim: 256
   ffn_dim: 2048
   num_layers: 3
-  num_heads: 4
   dropout: 0.1
-  use_learned_graph: true  # 设为 false 运行 w/o Aᵣ，传播只用带自环的化学键图。
+  cross_propagation: independent  # independent 为 OPT-005/1，joint 为 OPT-005/2。
 
 training:
   seed: 42

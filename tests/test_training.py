@@ -15,7 +15,7 @@ import torch
 import yaml
 
 from main import main
-from method.data import collate_pairs, molecule_graph
+from method.data import collate_pairs, molecule_graph, read_pairs
 from method.model import MolBridge
 from method.train import learning_rate, train, train_epoch
 
@@ -26,14 +26,103 @@ def read_rows(path):
 
 
 class TrainingPipelineTest(unittest.TestCase):
+    def test_saved_run_config_replays_cli_overrides(self):
+        config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yml").read_text())
+        config.update(data_root="inputs", output_root="artifacts", device="cpu")
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            source = root / "experiment.yml"
+            source.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+            def run_fold(config, dataset, fold, data_root, directory, device):
+                self.assertTrue((directory.parent / "config.yml").is_file())
+                return {"test": {"accuracy": 1.0}}
+
+            command = ["main.py", "--config", str(source), "--dataset", "Deng_metabolism",
+                       "--fold", "4", "2", "--device", "cuda"]
+            with patch("method.train.train_fold", side_effect=run_fold) as folds, redirect_stdout(io.StringIO()):
+                with patch.object(sys, "argv", command), patch("torch.cuda.current_device", return_value=3):
+                    main()
+
+                snapshot, = (root / "artifacts").glob("*/config.yml")
+                effective = yaml.safe_load(snapshot.read_text(encoding="utf-8"))
+                expected = deepcopy(config)
+                expected.update(dataset="Deng_metabolism", device="cuda:3", data_root=str(root / "inputs"),
+                                output_root=str(root / "artifacts"))
+                expected["datasets"]["Deng_metabolism"]["folds"] = [4, 2]
+                self.assertEqual(effective, expected)
+
+                with patch.object(sys, "argv", ["main.py", "--config", str(snapshot)]):
+                    main()
+
+            actual = [(call.args[1], call.args[2], call.args[3], str(call.args[5]))
+                      for call in folds.call_args_list]
+            self.assertEqual(actual, [("Deng_metabolism", i, root / "inputs", "cuda:3") for i in (4, 2)] * 2)
+            self.assertEqual(len(list((root / "artifacts").glob("*/config.yml"))), 2)
+            self.assertEqual(yaml.safe_load(source.read_text(encoding="utf-8")), config)
+
+    def test_metabolism_subset_trains_and_replays(self):
+        config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yml").read_text())
+        config.update(device="cpu")
+        config["model"].update(hidden_dim=8, classifier_dim=8, ffn_dim=16, num_layers=1, dropout=0)
+        config["training"].update(epochs=1, warmup_epochs=0, batch_size=4)
+        raw_rows = [("CO", "N", 38), ("excluded", "invalid", 17), ("C", "CC", 0),
+                    ("CCOCC", "CCCOCC", 8), ("CN", "O", 12)]
+        expected = [("CO", "N", 3), ("C", "CC", 0), ("CCOCC", "CCCOCC", 1), ("CN", "O", 2)]
+        self.addCleanup(torch.set_num_threads, torch.get_num_threads())
+        torch.set_num_threads(1)
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            fold = root / "data" / "Deng" / "0"
+            fold.mkdir(parents=True)
+            for split in ("train", "val", "test"):
+                with (fold / f"{split}.csv").open("w", newline="", encoding="utf-8") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(["smile_1", "smile_2", "label"])
+                    writer.writerows(raw_rows)
+            config_path = root / "config.yml"
+            config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+            command = ["main.py", "--config", str(config_path), "--dataset", "Deng_metabolism", "--fold", "0"]
+            with patch.object(sys, "argv", command), redirect_stdout(io.StringIO()):
+                main()
+
+            output, = (root / "runs").glob("Deng_metabolism-*/fold-0")
+            checkpoint = torch.load(output / "best.pt", map_location="cpu", weights_only=True)
+            self.assertEqual((checkpoint["source"], checkpoint["labels"]), ("Deng", [0, 8, 12, 38]))
+            self.assertEqual(checkpoint["model_args"]["num_classes"], 4)
+            self.assertEqual(checkpoint["model_args"]["cross_propagation"], "independent")
+            report = json.loads((output / "metrics.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["labels"], [0, 8, 12, 38])
+            self.assertIsNotNone(report["scores"]["test"]["macro_aupr"])
+            test_rows = read_rows(output / "test_predictions.csv")
+            self.assertEqual([(r["smile_1"], r["smile_2"], int(r["label"])) for r in test_rows], expected)
+            self.assertEqual([col for col in test_rows[0] if col.startswith("prob_")],
+                             ["prob_0", "prob_1", "prob_2", "prob_3"])
+
+            # 重评只需要数据根目录，标签映射与数据集来源从权重读取。
+            config_path.write_text("data_root: data\ndevice: cpu\n", encoding="utf-8")
+            command = ["main.py", "--config", str(config_path), "--evaluate", str(output / "best.pt")]
+            with patch.object(sys, "argv", command), redirect_stdout(io.StringIO()):
+                main()
+            replay, = output.glob("eval-*")
+            for name in ("metrics.json", "test_predictions.csv"):
+                self.assertEqual((replay / name).read_bytes(), (output / name).read_bytes())
+
+    def test_label_subset_mapping_follows_config_order(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "pairs.csv"
+            path.write_text("smile_1,smile_2,label\nCO,N,0\nC,CC,38\nO,C,8\n", encoding="utf-8")
+            self.assertEqual(read_pairs(path, 2, labels=[38, 0]), [("CO", "N", 1), ("C", "CC", 0)])
+            with self.assertRaisesRegex(ValueError, "num_classes.*labels"):
+                read_pairs(path, 3, labels=[38, 0])
+            with self.assertRaisesRegex(ValueError, "互不重复"):
+                read_pairs(path, 2, labels=[38, 38])
+            with self.assertRaisesRegex(ValueError, "没有符合 labels"):
+                read_pairs(path, 2, labels=[12, 13])
+
     def test_best_checkpoint_and_independent_evaluation(self):
         """三轮含同分与退步，早停关闭，选中首个最佳权重并独立重评。"""
-        self._check_checkpoint_evaluation(use_learned_graph=True)
-
-    def test_bond_only_checkpoint_and_independent_evaluation(self):
-        self._check_checkpoint_evaluation(use_learned_graph=False)
-
-    def _check_checkpoint_evaluation(self, *, use_learned_graph):
         pairs = [("CO", "N", 0), ("C", "CC", 1), ("CN", "O", 0)]
         splits = {
             "train": pairs,
@@ -47,7 +136,7 @@ class TrainingPipelineTest(unittest.TestCase):
             "data_root": "data", "output_root": "runs", "device": "cpu", "dataset": "tiny",
             "datasets": {"tiny": {"num_classes": 2, "folds": [0], "test_splits": test_splits}},
             "model": {"hidden_dim": 8, "classifier_dim": 8, "ffn_dim": 16,
-                      "num_layers": 1, "num_heads": 2, "dropout": 0, "use_learned_graph": use_learned_graph},
+                      "num_layers": 2, "dropout": 0, "cross_propagation": "joint"},
             "training": {"seed": 42, "batch_size": 2, "num_workers": 0, "lr": 0.001,
                          "weight_decay": 0, "clip_norm": 1.0, "epochs": 3, "warmup_epochs": 1, "patience": 0},
         }
@@ -88,8 +177,9 @@ class TrainingPipelineTest(unittest.TestCase):
 
             output, = (root / "runs").glob("*/fold-0")
             saved = torch.load(output / "best.pt", map_location="cpu", weights_only=True)
-            self.assertIs(saved["model_args"]["use_learned_graph"], use_learned_graph)
-            self.assertEqual("edge_qk.weight" in saved["weights"], use_learned_graph)
+            self.assertEqual(saved["model_args"]["cross_propagation"], "joint")
+            self.assertIn("query.weight", saved["weights"])
+            self.assertIn("key.weight", saved["weights"])
             history = read_rows(output / "history.csv")
             self.assertEqual([float(row["val_macro_f1"]) for row in history], [1.0, 1.0, 0.0])
             self.assertEqual(observed_learning_rates, [0.001, 0.001, 0.0])
@@ -133,7 +223,7 @@ class TrainingStrategyTest(unittest.TestCase):
         })
         self.assertEqual(config["model"], {
             "hidden_dim": 256, "classifier_dim": 256, "ffn_dim": 2048,
-            "num_layers": 3, "num_heads": 4, "dropout": 0.1, "use_learned_graph": True,
+            "num_layers": 3, "dropout": 0.1, "cross_propagation": "independent",
         })
 
     def test_c24_learning_rate_and_short_runs(self):
@@ -152,7 +242,7 @@ class TrainingStrategyTest(unittest.TestCase):
         """对照原 C24 的逐批更新，验证裁剪位置、AdamW 权重和尾批。"""
         torch.manual_seed(42)
         model = MolBridge(2, hidden_dim=8, classifier_dim=8, ffn_dim=16,
-                          num_layers=1, num_heads=2, dropout=0.1)
+                          num_layers=1, dropout=0.1)
         reference = deepcopy(model)
         samples = [(molecule_graph("CO"), molecule_graph("N"), 0),
                    (molecule_graph("C"), molecule_graph("CC"), 1),
@@ -181,7 +271,7 @@ class TrainingStrategyTest(unittest.TestCase):
 
     def test_nonfinite_gradients_do_not_update_weights(self):
         model = MolBridge(2, hidden_dim=8, classifier_dim=8, ffn_dim=16,
-                          num_layers=1, num_heads=2, dropout=0)
+                          num_layers=1, dropout=0)
         with torch.no_grad():
             model.atom_encoder[0].weight.fill_(float("nan"))
         optimizer = torch.optim.AdamW(model.parameters(), lr=0.005)

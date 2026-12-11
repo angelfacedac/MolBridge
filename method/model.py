@@ -1,6 +1,7 @@
-"""MolBridge 的原子级联合图与多尺度图细化模型。"""
+"""MolBridge 的单向、双向跨药传播和多尺度读出。"""
 
 import math
+from typing import NamedTuple
 
 import torch
 from torch import Tensor, nn
@@ -9,29 +10,54 @@ from .data.molecule import ATOM_DIM
 from .data.pair import DrugPairBatch
 
 
-def assemble_pair(pairs: DrugPairBatch) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """从紧凑批次直接生成 C24 的稠密输入，并返回真实原子的扁平索引。"""
-    lengths = pairs.pair_ptr.diff()
-    batch_size, width = len(lengths), pairs.max_atoms
-    atom_count, atom_dim = pairs.features.shape
+class PaddedDrug(NamedTuple):
+    """一侧药物的批量特征、化学键和真实原子位置。"""
+
+    features: Tensor
+    bonds: Tensor
+    padding_mask: Tensor
+    real_indices: Tensor | None
+
+
+def assemble_drugs(pairs: DrugPairBatch) -> tuple[PaddedDrug, PaddedDrug]:
+    """从紧凑药对批次分别组装两侧药物，同侧按最长分子补位。"""
+    starts = pairs.pair_ptr[:-1]
+    splits = pairs.pair_ptr.new_tensor(pairs.split)
+    ends = pairs.pair_ptr[1:]
+    lengths = (splits - starts, ends - splits)
+    widths = torch.stack((lengths[0].max(), lengths[1].max())).tolist()
+    batch_size = len(starts)
+    atom_dim = pairs.features.size(-1)
     device = pairs.features.device
 
-    # 从连续原子编号算出所属药对及在该药对中的位置。
-    pair_index = torch.arange(batch_size, device=device).repeat_interleave(lengths, output_size=atom_count)
-    local_atom = torch.arange(atom_count, device=device) - pairs.pair_ptr[pair_index]
-    flat_atom = pair_index * width + local_atom
-    features = pairs.features.new_zeros((batch_size * width, atom_dim))
-    features.index_copy_(0, flat_atom, pairs.features)
+    atom_ids = torch.arange(len(pairs.features), device=device)
+    pair_ids = torch.arange(batch_size, device=device).repeat_interleave(
+        ends - starts, output_size=len(pairs.features),
+    )
+    right = atom_ids >= splits[pair_ids]
+    local_atoms = atom_ids - torch.where(right, splits[pair_ids], starts[pair_ids])
 
     row, column = pairs.bond_index
-    bonds = pairs.bond_weight.new_zeros((batch_size, width, width))
-    bonds[pair_index[row], local_atom[row], local_atom[column]] = pairs.bond_weight
-    padding = torch.arange(width, device=device)[None, :] >= lengths[:, None]
-    return features.view(batch_size, width, atom_dim), bonds, padding, flat_atom
+    drugs = []
+    for side, counts, width in zip((~right, right), lengths, widths, strict=True):
+        indices = side.nonzero(as_tuple=True)[0]
+        flat_atoms = pair_ids[indices] * width + local_atoms[indices]
+        features = pairs.features.new_zeros((batch_size * width, atom_dim))
+        features.index_copy_(0, flat_atoms, pairs.features[indices])
+
+        # 缓存中的化学键坐标始终落在同一个分子内。
+        bonds = pairs.bond_weight.new_zeros((batch_size, width, width))
+        edge_ids = side[row].nonzero(as_tuple=True)[0]
+        edge_row, edge_column = row[edge_ids], column[edge_ids]
+        bonds[pair_ids[edge_row], local_atoms[edge_row], local_atoms[edge_column]] = pairs.bond_weight[edge_ids]
+        padding = torch.arange(width, device=device)[None, :] >= counts[:, None]
+        real_indices = flat_atoms if flat_atoms.numel() < batch_size * width else None
+        drugs.append(PaddedDrug(features.view(batch_size, width, atom_dim), bonds, padding, real_indices))
+    return drugs[0], drugs[1]
 
 
 class GraphRefinementBlock(nn.Module):
-    """在同一张联合图上传递消息，再用前馈网络更新每个原子。"""
+    """按 OPT-000/3 的两次残差更新接收侧原子。"""
 
     def __init__(self, hidden_dim: int, ffn_dim: int, dropout: float):
         super().__init__()
@@ -45,13 +71,12 @@ class GraphRefinementBlock(nn.Module):
         )
         self.ffn_norm = nn.LayerNorm(hidden_dim)
 
-    def forward(self, atoms: Tensor, adjacency: Tensor, real_indices: Tensor | None = None) -> Tensor:
-        messages = adjacency @ atoms
+    def forward(self, atoms: Tensor, messages: Tensor, real_indices: Tensor | None) -> Tensor:
         atoms = self.message_norm(atoms + messages)
         if real_indices is None:
             return self.ffn_norm(atoms + self.ffn(atoms))
 
-        # LayerNorm 和 FFN 都逐原子计算，补位行可跳过，传播前再恢复批次形状。
+        # FFN 只处理真实原子，更新后恢复稠密批次以供下一轮传播。
         flat_atoms = atoms.flatten(0, 1)
         real_atoms = flat_atoms.index_select(0, real_indices)
         updated = self.ffn_norm(real_atoms + self.ffn(real_atoms))
@@ -68,35 +93,22 @@ class MolBridge(nn.Module):
         hidden_dim: int = 256,
         ffn_dim: int = 2048,
         num_layers: int = 3,
-        num_heads: int = 4,
         dropout: float = 0.1,
         classifier_dim: int = 256,
-        use_learned_graph: bool = True,
+        cross_propagation: str = "independent",
     ):
         super().__init__()
-        if num_classes < 1 or num_layers < 1:
-            raise ValueError("类别数和图细化层数必须大于零")
-        if hidden_dim < 1 or num_heads < 1 or hidden_dim % num_heads != 0:
-            raise ValueError("隐藏维度和头数须为正整数，且隐藏维度须能被头数整除")
-        self.use_learned_graph = use_learned_graph
+        if num_classes < 1 or num_layers < 1 or hidden_dim < 1:
+            raise ValueError("类别数、图细化层数和隐藏维度必须大于零")
+        if cross_propagation not in ("independent", "joint"):
+            raise ValueError("cross_propagation 必须为 independent 或 joint")
+        self.cross_propagation = cross_propagation
         self.atom_encoder = nn.Sequential(
             nn.Linear(atom_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.ReLU(),
             nn.Dropout(dropout),
         )
-        # 两种设置都沿用 C24 的初始化顺序，使后续共享层在相同种子下初值一致。
-        edge_qk = nn.Linear(hidden_dim, 2 * hidden_dim)
-        # 原注意力对合并的 Q/K/V 权重做 Xavier 初始化，保留其中 Q、K 的取值范围。
-        bound = math.sqrt(6 / (hidden_dim + 3 * hidden_dim))
-        nn.init.uniform_(edge_qk.weight, -bound, bound)
-        nn.init.zeros_(edge_qk.bias)
-        if self.use_learned_graph:
-            self.head_shape = (num_heads, hidden_dim // num_heads)
-            self.edge_qk = edge_qk
-            self.edge_dropout = nn.Dropout(dropout)
-            # 各层共享同一张图，混合比例只用一个标量。
-            self.graph_mix_logit = nn.Parameter(torch.tensor(0.0))
         self.blocks = nn.ModuleList(
             GraphRefinementBlock(hidden_dim, ffn_dim, dropout) for _ in range(num_layers)
         )
@@ -107,45 +119,70 @@ class MolBridge(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(classifier_dim, num_classes),
         )
+        self.query = nn.Linear(hidden_dim, hidden_dim)
+        self.key = nn.Linear(hidden_dim, hidden_dim)
+        self.attention_scale = math.sqrt(hidden_dim)
 
-    def joint_adjacency(self, atoms: Tensor, bonds: Tensor, padding_mask: Tensor) -> Tensor:
-        """构造供所有图细化层共用的邻接矩阵。"""
-        if not self.use_learned_graph:
-            return bonds
+    def cross_messages(self, receivers: Tensor, senders: Tensor, sender_padding: Tensor) -> Tensor:
+        """在发送药物的真实原子上归一化，再聚合这些原子的当前表示。"""
+        query = self.query(receivers)
+        key = self.key(senders)
+        scores = (query / self.attention_scale) @ key.transpose(-2, -1)
+        no_senders = sender_padding.all(dim=-1)[:, None, None]
+        scores.masked_fill_(sender_padding[:, None, :], float("-inf"))
+        # 允许整行没有发送原子，避免全 -inf 的 Softmax。
+        scores.masked_fill_(no_senders, 0)
+        return (scores.softmax(dim=-1) @ senders).masked_fill(no_senders, 0)
 
-        # 在药对的全部有效原子上学习连边，再与含自环的化学键图混合。
-        # 保留原建图方式：打分器独立学习，原子编码器的梯度来自后续消息传递。
-        query, key = self.edge_qk(atoms.detach()).chunk(2, dim=-1)
-        # 每个头独立比较原子，形状为 [药对数, 头数, 原子数, 每头维度]。
-        query = query.unflatten(-1, self.head_shape).transpose(1, 2)
-        key = key.unflatten(-1, self.head_shape).transpose(1, 2)
-        scores = (query / math.sqrt(query.size(-1))) @ key.transpose(-2, -1)
-        scores = scores.masked_fill(padding_mask[:, None, None, :], float("-inf"))
-        # 对有效目标原子归一化，每个头单独做 dropout，再平均得到一张学习图。
-        per_head_weights = scores.softmax(dim=-1)
-        # 补位源原子的整行在 softmax 后清零，避免全 -inf 行产生 NaN。
-        per_head_weights = per_head_weights.masked_fill(padding_mask[:, None, :, None], 0)
-        per_head_weights = self.edge_dropout(per_head_weights)
-        edge_weights = per_head_weights.mean(dim=1)
+    def _messages(self, drug: PaddedDrug, atoms: Tensor, senders: Tensor, source: PaddedDrug) -> Tensor:
+        return drug.bonds @ atoms + self.cross_messages(atoms, senders, source.padding_mask)
 
-        mix = self.graph_mix_logit.sigmoid()
-        adjacency = (1 - mix) * bonds + mix * edge_weights
-        padded_edges = padding_mask.unsqueeze(1) | padding_mask.unsqueeze(2)
-        return adjacency.masked_fill(padded_edges, 0)
+    def _bond_states(self, drug: PaddedDrug, atoms: Tensor) -> list[Tensor]:
+        """每轮开始时的纯化学键状态，复用同轮的图细化层。"""
+        states = [atoms]
+        for step in range(len(self.blocks) - 1):
+            atoms = self.blocks[step](atoms, drug.bonds @ atoms, drug.real_indices)
+            states.append(atoms)
+        return states
+
+    def _directed_readout(
+        self, receiver: PaddedDrug, atoms: Tensor, source: PaddedDrug, source_states: list[Tensor],
+    ) -> Tensor:
+        """完整更新一侧，跨药消息仅从对侧纯化学键轨迹读取。"""
+        multiscale = atoms
+        for block, senders in zip(self.blocks, source_states, strict=True):
+            messages = self._messages(receiver, atoms, senders, source)
+            atoms = block(atoms, messages, receiver.real_indices)
+            multiscale = multiscale + atoms
+        return multiscale
+
+    def _joint_readout(
+        self, left: PaddedDrug, left_atoms: Tensor, right: PaddedDrug, right_atoms: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """每轮先计算两个方向的消息，再同步更新两侧。"""
+        left_multiscale, right_multiscale = left_atoms, right_atoms
+        for block in self.blocks:
+            left_messages = self._messages(left, left_atoms, right_atoms, right)
+            right_messages = self._messages(right, right_atoms, left_atoms, left)
+            left_atoms = block(left_atoms, left_messages, left.real_indices)
+            right_atoms = block(right_atoms, right_messages, right.real_indices)
+            left_multiscale = left_multiscale + left_atoms
+            right_multiscale = right_multiscale + right_atoms
+        return left_multiscale, right_multiscale
 
     def forward(self, batch: DrugPairBatch) -> Tensor:
-        """对一批药对建图、传播并分类，返回每个药对的类别分数。"""
-        atom_features, bonds, padding_mask, flat_atom = assemble_pair(batch)
-        atoms = self.atom_encoder(atom_features)
-        adjacency = self.joint_adjacency(atoms, bonds, padding_mask)
+        left, right = assemble_drugs(batch)
+        left_atoms = self.atom_encoder(left.features)
+        right_atoms = self.atom_encoder(right.features)
 
-        # FFN 复用拼图时算出的真实原子索引。
-        real_indices = flat_atom if len(flat_atom) < padding_mask.numel() else None
+        if self.cross_propagation == "independent":
+            left_states = self._bond_states(left, left_atoms)
+            right_states = self._bond_states(right, right_atoms)
+            left_features = self._directed_readout(left, left_atoms, right, right_states)
+            right_features = self._directed_readout(right, right_atoms, left, left_states)
+        else:
+            left_features, right_features = self._joint_readout(left, left_atoms, right, right_atoms)
 
-        # 读出同时使用初始特征与每一层的输出，保留不同传播深度的信息。
-        multiscale = atoms
-        for block in self.blocks:
-            atoms = block(atoms, adjacency, real_indices)
-            multiscale = multiscale + atoms
-        pair_features = multiscale.masked_fill(padding_mask.unsqueeze(-1), 0).sum(dim=1)
-        return self.classifier(pair_features)
+        left_readout = left_features.masked_fill(left.padding_mask.unsqueeze(-1), 0).sum(dim=1)
+        right_readout = right_features.masked_fill(right.padding_mask.unsqueeze(-1), 0).sum(dim=1)
+        return self.classifier(left_readout + right_readout)
