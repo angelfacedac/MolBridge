@@ -1,11 +1,12 @@
-"""MolBridge 的双专家传播与多尺度图细化模型。"""
+"""MolBridge 的化学键、跨药注意力与多尺度图细化模型。"""
+
+import math
 
 import torch
 from torch import Tensor, nn
 
 from .data.molecule import ATOM_DIM
 from .data.pair import DrugPairBatch
-from .expert_routing import ExpertRouting, drug_atom_masks
 
 
 def assemble_pair(pairs: DrugPairBatch) -> tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -29,31 +30,46 @@ def assemble_pair(pairs: DrugPairBatch) -> tuple[Tensor, Tensor, Tensor, Tensor]
     return features.view(batch_size, width, atom_dim), bonds, padding, flat_atom
 
 
+def cross_drug_mask(batch: DrugPairBatch, padding_mask: Tensor) -> Tensor:
+    """标记属于同一药对、不同药物的真实原子对。"""
+    left_lengths = batch.pair_ptr.new_tensor(batch.split) - batch.pair_ptr[:-1]
+    positions = torch.arange(padding_mask.size(1), device=padding_mask.device)
+    left = positions < left_lengths[:, None]
+    real = ~padding_mask
+    return (left[:, :, None] != left[:, None, :]) & real[:, :, None] & real[:, None, :]
+
+
 class GraphRefinementBlock(nn.Module):
-    """用聚合后的消息更新原子表示。"""
+    """将自身表示和两路消息拼接，再更新原子。"""
 
     def __init__(self, hidden_dim: int, ffn_dim: int, dropout: float):
         super().__init__()
-        self.message_norm = nn.LayerNorm(hidden_dim)
         self.ffn = nn.Sequential(
-            nn.Linear(hidden_dim, ffn_dim),
+            nn.Linear(3 * hidden_dim, ffn_dim),
             nn.ReLU(),
             nn.Dropout(dropout),
             nn.Linear(ffn_dim, hidden_dim),
             nn.Dropout(dropout),
         )
-        self.ffn_norm = nn.LayerNorm(hidden_dim)
+        self.norm = nn.LayerNorm(hidden_dim)
 
-    def forward(self, atoms: Tensor, messages: Tensor, real_indices: Tensor | None = None) -> Tensor:
-        atoms = self.message_norm(atoms + messages)
+    def forward(
+        self, atoms: Tensor, bond_messages: Tensor, cross_messages: Tensor,
+        real_indices: Tensor | None = None,
+    ) -> Tensor:
+        batch_size, width, hidden_dim = atoms.shape
+        if real_indices is not None:
+            # 先取出真实原子，再拼接，省去补位行的 FFN 计算。
+            atoms = atoms.flatten(0, 1).index_select(0, real_indices)
+            bond_messages = bond_messages.flatten(0, 1).index_select(0, real_indices)
+            cross_messages = cross_messages.flatten(0, 1).index_select(0, real_indices)
+        inputs = torch.cat((atoms, bond_messages, cross_messages), dim=-1)
+        updated = self.norm(atoms + self.ffn(inputs))
         if real_indices is None:
-            return self.ffn_norm(atoms + self.ffn(atoms))
-
-        # LayerNorm 和 FFN 都逐节点计算，补位行可跳过，传播前再恢复批次形状。
-        flat_atoms = atoms.flatten(0, 1)
-        real_atoms = flat_atoms.index_select(0, real_indices)
-        updated = self.ffn_norm(real_atoms + self.ffn(real_atoms))
-        return updated.new_zeros(flat_atoms.shape).index_copy_(0, real_indices, updated).view_as(atoms)
+            return updated
+        restored = updated.new_zeros((batch_size * width, hidden_dim))
+        restored.index_copy_(0, real_indices, updated)
+        return restored.view(batch_size, width, hidden_dim)
 
 
 class MolBridge(nn.Module):
@@ -90,20 +106,35 @@ class MolBridge(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(classifier_dim, num_classes),
         )
-        self.expert_routing = ExpertRouting(hidden_dim, num_layers)
+        self.cross_qk = nn.Linear(hidden_dim, 2 * hidden_dim)
+        self.attention_scale = math.sqrt(hidden_dim)
+
+    def cross_messages(self, atoms: Tensor, cross_mask: Tensor, no_cross_neighbors: Tensor) -> Tensor:
+        """单头 Q/K 在对侧原子上打分，再聚合对侧的当前表示。"""
+        query, key = self.cross_qk(atoms).chunk(2, dim=-1)
+        scores = (query / self.attention_scale) @ key.transpose(-2, -1)
+        scores.masked_fill_(~cross_mask, float("-inf"))
+        # 没有候选邻居的接收行先用有限分数计算，避免 Softmax 产生 NaN。
+        scores.masked_fill_(no_cross_neighbors, 0)
+        weights = scores.softmax(dim=-1)
+        return (weights @ atoms).masked_fill(no_cross_neighbors, 0)
 
     def forward(self, batch: DrugPairBatch) -> Tensor:
-        """编码药对原子，用双专家逐轮传播，最后读出药对分数。"""
+        """编码药对原子，逐轮拼接两路消息，最后读出药对分数。"""
         atom_features, bonds, padding_mask, flat_atom = assemble_pair(batch)
+        # 原子自身单独进入 FFN 和残差，化学键消息只来自相邻原子。
+        bonds.diagonal(dim1=-2, dim2=-1).zero_()
         atoms = self.atom_encoder(atom_features)
-        drug_masks = drug_atom_masks(batch, padding_mask)
+        cross_mask = cross_drug_mask(batch, padding_mask)
+        no_cross_neighbors = ~cross_mask.any(dim=-1, keepdim=True)
         real_indices = flat_atom if len(flat_atom) < padding_mask.numel() else None
 
         # 读出同时使用初始特征与每一层的输出，保留不同传播深度的信息。
         multiscale = atoms
-        for step, block in enumerate(self.blocks):
-            messages = self.expert_routing(atoms, bonds, drug_masks, step)
-            atoms = block(atoms, messages, real_indices)
+        for block in self.blocks:
+            bond_messages = bonds @ atoms
+            cross_messages = self.cross_messages(atoms, cross_mask, no_cross_neighbors)
+            atoms = block(atoms, bond_messages, cross_messages, real_indices)
             multiscale = multiscale + atoms
         pair_features = multiscale.masked_fill(padding_mask.unsqueeze(-1), 0).sum(dim=1)
         return self.classifier(pair_features)

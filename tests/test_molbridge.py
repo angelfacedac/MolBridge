@@ -6,8 +6,7 @@ from copy import deepcopy
 import torch
 
 from method.data import DrugPairBatch, collate_pairs, molecule_graph
-from method.expert_routing import drug_atom_masks
-from method.model import MolBridge, assemble_pair
+from method.model import MolBridge, assemble_pair, cross_drug_mask
 from method.train import batch_loss, evaluate
 
 
@@ -105,15 +104,17 @@ class MolBridgeTests(unittest.TestCase):
         for block in model.blocks:
             self.addCleanup(block.ffn.register_forward_pre_hook(record_shape).remove)
         actual = model(pairs)
-        self.assertEqual(shapes, [(14, 8)] * len(model.blocks))
+        self.assertEqual(shapes, [(14, 24)] * len(model.blocks))
 
         features, bonds, padding, _ = assemble_pair(pairs)
+        bonds.diagonal(dim1=-2, dim2=-1).zero_()
         atoms = reference.atom_encoder(features)
-        drug_masks = drug_atom_masks(pairs, padding)
+        cross_mask = cross_drug_mask(pairs, padding)
+        no_cross_neighbors = ~cross_mask.any(dim=-1, keepdim=True)
         multiscale = atoms
-        for step, block in enumerate(reference.blocks):
-            messages = reference.expert_routing(atoms, bonds, drug_masks, step)
-            atoms = block(atoms, messages)
+        for block in reference.blocks:
+            cross_messages = reference.cross_messages(atoms, cross_mask, no_cross_neighbors)
+            atoms = block(atoms, bonds @ atoms, cross_messages)
             multiscale = multiscale + atoms
         expected = reference.classifier(multiscale.masked_fill(padding.unsqueeze(-1), 0).sum(dim=1))
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
@@ -135,7 +136,7 @@ class MolBridgeTests(unittest.TestCase):
         batch_loss(scores, labels).backward()
         for weight in (
             self.model.atom_encoder[0].weight,
-            self.model.expert_routing.router.weight,
+            self.model.cross_qk.weight,
             self.model.classifier[2].weight,
         ):
             self.assertIsNotNone(weight.grad)

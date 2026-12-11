@@ -1,13 +1,13 @@
 # MolBridge
 
-本分支使用 OPT-002/2 的非线性双专家传播，根据两种药物的 SMILES 预测相互作用事件类型。输入 CSV 的列名为 `smile_1,smile_2,label`，标签从 0 开始。内置 Deng、Ryu 及 inductive 划分，数据位于根目录的 `data/`。
+本分支使用 OPT-004/1 的化学键与跨药注意力消息拼接，根据两种药物的 SMILES 预测相互作用事件类型。输入 CSV 的列名为 `smile_1,smile_2,label`，标签从 0 开始。内置 Deng、Ryu 及 inductive 划分，数据位于根目录的 `data/`。
 
 ## 模型如何计算
 
 1. RDKit 将分子转成原子特征和带自环的化学键图。75 维特征依次表示元素、度、隐式价、形式电荷、自由基电子、杂化、芳香性及氢数。每个分子保留全部原子，缓存原子特征与非零化学键坐标。数据加载器按药对紧凑拼接，返回 `pairs, labels`。
 2. `model(batch)` 根据药对边界在计算设备上生成稠密输入，再编码原子。单个药对也可用 `DrugPairBatch.from_pairs([(drug1, drug2)])` 打包。
-3. 每轮先用 `Linear → ReLU → Linear` 分别变换发送原子的表示。化学键消息按带自环的键权重求和，跨药消息在另一种药的真实原子上取均值。路由器把中心原子表示和轮次 one-hot 拼接，经线性打分和 Softmax 得到两类权重，将两路消息加权相加。
-4. MGRM 用融合消息更新原子。每层先做 `Z = LayerNorm(H + M)`，再做 `H = LayerNorm(Z + FFN(Z))`。将初始表示和各层输出相加，对真实原子求和，再用分类头预测。
+3. 每轮按真实化学键聚合分子内消息，传播时去掉缓存图的自环。用共享的单头 Q/K 投影，根据当前原子表示计算跨药边权。每个原子只在对侧真实原子上做 Softmax，再用边权聚合它们的当前表示。
+4. 将中心原子当前表示、化学键消息和跨药消息拼接后送入该轮的 FFN，对结果做残差更新和 LayerNorm。将初始表示和各层输出相加，对真实原子求和，再用分类头预测。
 
 源码集中在 `method/`。根目录的 `data/` 存放实验数据，`method/data/` 提供原子编码、分子图和数据加载代码。
 
@@ -18,8 +18,7 @@
 | 按药对拼接原子与键坐标、记录药对边界 | [pair.py](method/data/pair.py) |
 | 读取药对 CSV、从缓存取图并组批 | [dataset.py](method/data/dataset.py) |
 | 加载分子缓存、构图并写回新分子 | [cache.py](method/data/cache.py) |
-| 原子编码、逐轮更新、读出和分类 | [model.py](method/model.py) |
-| 化学键和跨药消息聚合、逐轮路由 | [expert_routing.py](method/expert_routing.py) |
+| 原子编码、跨药注意力、逐轮更新和读出 | [model.py](method/model.py) |
 | 训练、选模与重评 | [train.py](method/train.py) |
 | 计算评价指标、保存逐药对预测 | [metrics.py](method/metrics.py) |
 
@@ -48,7 +47,7 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt --device cpu
 
 ## 默认训练配置（C24）
 
-默认在 Deng 的五次预设划分上训练双专家模型，沿用 C24 的 FP32、seed 42、AdamW、batch size 512、学习率峰值 0.005、weight decay 0.01 和梯度裁剪最大范数 1.0。每折训练 200 轮，早停关闭（`patience: 0`）。
+默认在 Deng 的五次预设划分上训练 OPT-004/1，沿用 C24 的 FP32、seed 42、AdamW、batch size 512、学习率峰值 0.005、weight decay 0.01 和梯度裁剪最大范数 1.0。每折训练 200 轮，早停关闭（`patience: 0`）。
 
 学习率在每轮训练前设置。沿用 C24 搜索脚本的实际时序：第 1–5 轮从 0.001 线性升至 0.005，第 6 轮仍为 0.005，之后余弦下降，第 200 轮为 0。`warmup_epochs` 控制预热轮数，`clip_norm` 控制每批更新前的梯度裁剪。开启早停时，学习率仍按 `epochs` 的完整预算调度。
 

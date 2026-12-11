@@ -176,7 +176,7 @@ class TrainingPipelineTest(unittest.TestCase):
 
             output, = (root / "runs").glob("*/fold-0")
             saved = torch.load(output / "best.pt", map_location="cpu", weights_only=True)
-            self.assertIn("expert_routing.router.weight", saved["weights"])
+            self.assertIn("cross_qk.weight", saved["weights"])
             history = read_rows(output / "history.csv")
             self.assertEqual([float(row["val_macro_f1"]) for row in history], [1.0, 1.0, 0.0])
             self.assertEqual(observed_learning_rates, [0.001, 0.001, 0.0])
