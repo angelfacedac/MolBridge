@@ -6,6 +6,7 @@ import json
 import math
 import random
 import subprocess
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from statistics import mean
@@ -14,6 +15,7 @@ from tempfile import mkdtemp
 import numpy as np
 import torch
 import torch.nn.functional as F
+import yaml
 
 from .data import make_loader, prepare_molecule_cache, read_pairs
 from .metrics import classification_metrics, ranking_metrics, write_predictions
@@ -94,8 +96,8 @@ def evaluate(model, loader, device, *, collect_probabilities=False):
     return metrics, predictions, probabilities
 
 
-def prepare_splits(data_root, folder, splits, num_classes):
-    records = {split: read_pairs(folder / f"{split}.csv", num_classes) for split in splits}
+def prepare_splits(data_root, folder, splits, num_classes, *, labels=None):
+    records = {split: read_pairs(folder / f"{split}.csv", num_classes, labels=labels) for split in splits}
     smiles = (smiles for rows in records.values() for first, second, _ in rows for smiles in (first, second))
     return records, prepare_molecule_cache(data_root, smiles)
 
@@ -103,7 +105,7 @@ def prepare_splits(data_root, folder, splits, num_classes):
 def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
     # 同一个入口用于训练结束时测试和日后重新评分，输出行序与原 CSV 对齐。
     saved = torch.load(path, map_location="cpu", weights_only=True)
-    folder = data_root / saved["dataset"] / str(saved["fold"])
+    folder = data_root / saved.get("source", saved["dataset"]) / str(saved["fold"])
     hashes = split_hashes(folder, saved["test_splits"])
     # 先核验全部测试文件，避免较晚的划分核验失败时留下前一划分的输出。
     hash_file = path.parent / "split_hashes.json"
@@ -112,8 +114,11 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
         for split, digest in hashes.items():
             if digest != expected.get(split):
                 raise ValueError(f"{folder / (split + '.csv')} 的 SHA-256 与 {hash_file} 记录不符。")
-    records, cache = prepare_splits(data_root, folder, saved["test_splits"], saved["model_args"]["num_classes"])
-    model = MolBridge(**saved["model_args"])
+    model_args = saved["model_args"]
+    labels = saved.get("labels")
+    model = MolBridge(**model_args)
+    records, cache = prepare_splits(data_root, folder, saved["test_splits"], model_args["num_classes"],
+                                    labels=labels)
     model.load_state_dict(saved["weights"])
     model.to(device)
     if output_dir is None:
@@ -123,7 +128,10 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
         loader = make_loader(rows, cache, saved)
         results[split], predictions, probabilities = evaluate(model, loader, device, collect_probabilities=True)
         write_predictions(output_dir / f"{split}_predictions.csv", loader.dataset.records, predictions, probabilities)
-    write_json(output_dir / "metrics.json", {"epoch": saved["epoch"], "scores": results, "split_sha256": hashes})
+    report = {"epoch": saved["epoch"], "scores": results, "split_sha256": hashes}
+    if labels is not None:
+        report["labels"] = labels
+    write_json(output_dir / "metrics.json", report)
     print(f"评估目录 {output_dir}\n{results}", flush=True)
     return results
 
@@ -135,8 +143,11 @@ def train_fold(config, dataset, fold, data_root, directory, device):
     random.seed(settings["seed"])
     np.random.seed(settings["seed"])
     torch.manual_seed(settings["seed"])
-    folder = data_root / dataset / str(fold)
-    records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"])
+    source = spec.get("source", dataset)
+    labels = spec.get("labels")
+    folder = data_root / source / str(fold)
+    records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"],
+                                    labels=labels)
     train_loader = make_loader(records["train"], cache, settings, shuffle=True)
     valid_loader = make_loader(records["val"], cache, settings)
     model = MolBridge(**model_args).to(device)
@@ -166,6 +177,7 @@ def train_fold(config, dataset, fold, data_root, directory, device):
                 saved = {
                     "weights": model.state_dict(), "model_args": model_args, "epoch": epoch,
                     "val_macro_f1": score, "dataset": dataset, "fold": fold,
+                    "source": source, "labels": labels,
                     "test_splits": spec["test_splits"], "batch_size": settings["batch_size"],
                     "num_workers": settings["num_workers"],
                 }
@@ -200,10 +212,20 @@ def train(config, dataset, folds, data_root, output_root, device):
     if (not all(math.isfinite(settings[key]) for key in ("lr", "weight_decay", "clip_norm"))
             or settings["lr"] <= 0 or settings["weight_decay"] < 0 or settings["clip_norm"] <= 0):
         raise ValueError("lr 和 clip_norm 必须为有限正数，weight_decay 必须为有限非负数。")
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
     output_root.mkdir(parents=True, exist_ok=True)
     prefix = f"{dataset}-{datetime.now():%Y%m%d-%H%M%S}-"
     directory = Path(mkdtemp(prefix=prefix, dir=output_root))
     print(f"训练目录 {directory}", flush=True)
+    resolved_config = deepcopy(config)
+    resolved_config.update(dataset=dataset, device=str(device), data_root=str(data_root.resolve()),
+                           output_root=str(output_root.resolve()))
+    resolved_config["datasets"][dataset]["folds"] = list(folds)
+    (directory / "config.yml").write_text(
+        yaml.safe_dump(resolved_config, allow_unicode=True, sort_keys=False), encoding="utf-8",
+    )
     write_json(directory / "run.json", {
         "config": config, "dataset": dataset, "folds": folds, "device": str(device),
         "data_root": str(data_root), "torch_version": str(torch.__version__), "code": code_revision(),
