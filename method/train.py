@@ -125,7 +125,7 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
         output_dir = Path(mkdtemp(prefix="eval-", dir=path.resolve().parent))
     results = {}
     for split, rows in records.items():
-        loader = make_loader(rows, cache, saved)
+        loader = make_loader(rows, cache, saved, model_args=model_args)
         results[split], predictions, probabilities = evaluate(model, loader, device, collect_probabilities=True)
         write_predictions(output_dir / f"{split}_predictions.csv", loader.dataset.records, predictions, probabilities)
     report = {"epoch": saved["epoch"], "scores": results, "split_sha256": hashes}
@@ -148,8 +148,8 @@ def train_fold(config, dataset, fold, data_root, directory, device):
     folder = data_root / source / str(fold)
     records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"],
                                     labels=labels)
-    train_loader = make_loader(records["train"], cache, settings, shuffle=True)
-    valid_loader = make_loader(records["val"], cache, settings)
+    train_loader = make_loader(records["train"], cache, settings, shuffle=True, model_args=model_args)
+    valid_loader = make_loader(records["val"], cache, settings, model_args=model_args)
     model = MolBridge(**model_args).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings["lr"], weight_decay=settings["weight_decay"])
     best_f1, best_epoch = -1.0, 0

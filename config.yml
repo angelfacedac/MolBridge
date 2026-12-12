@@ -16,6 +16,8 @@ model:
   num_layers: 3
   dropout: 0.1
   cross_propagation: independent  # independent 为 OPT-005/1，joint 为 OPT-005/2。
+  cross_edge_density: 1.0  # AN-001 在 joint 模式下设为 0、0.01、0.05、0.2 或 0.5。
+  cross_edge_seed: 42  # 固定跨药边序，独立于训练随机种子。
 
 training:
   seed: 42

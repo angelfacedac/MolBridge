@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 from collections.abc import Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import NamedTuple
 
@@ -84,14 +85,21 @@ class DrugPairDataset(Dataset):
 
 def collate_pairs(
     samples: list[tuple[MoleculeEdges | MoleculeGraph, MoleculeEdges | MoleculeGraph, int]],
+    *,
+    cross_edge_density: float = 1.0,
+    cross_edge_seed: int = 42,
 ) -> tuple[DrugPairBatch, torch.Tensor]:
     """数据和标签按同一药对顺序排列，传给模型前不做原子补位。"""
     pairs = [(left, right) for left, right, _ in samples]
     labels = torch.tensor([label for _, _, label in samples])
-    return DrugPairBatch.from_pairs(pairs), labels
+    batch = DrugPairBatch.from_pairs(pairs, cross_edge_density=cross_edge_density, cross_edge_seed=cross_edge_seed)
+    return batch, labels
 
 
-def make_loader(records, cache, settings, *, shuffle=False):
+def make_loader(records, cache, settings, *, shuffle=False, model_args=None):
     dataset = DrugPairDataset(records, cache)
+    model_args = model_args or {}
+    collate = partial(collate_pairs, cross_edge_density=model_args.get("cross_edge_density", 1.0),
+                      cross_edge_seed=model_args.get("cross_edge_seed", 42))
     return DataLoader(dataset, batch_size=settings["batch_size"], shuffle=shuffle,
-                      num_workers=settings["num_workers"], collate_fn=collate_pairs)
+                      num_workers=settings["num_workers"], collate_fn=collate)

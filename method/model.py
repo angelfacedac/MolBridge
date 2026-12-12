@@ -96,13 +96,23 @@ class MolBridge(nn.Module):
         dropout: float = 0.1,
         classifier_dim: int = 256,
         cross_propagation: str = "independent",
+        cross_edge_density: float = 1.0,
+        cross_edge_seed: int = 42,
     ):
         super().__init__()
         if num_classes < 1 or num_layers < 1 or hidden_dim < 1:
             raise ValueError("类别数、图细化层数和隐藏维度必须大于零")
         if cross_propagation not in ("independent", "joint"):
             raise ValueError("cross_propagation 必须为 independent 或 joint")
+        if not 0 <= cross_edge_density <= 1:
+            raise ValueError("cross_edge_density 必须在 [0, 1] 内")
+        if cross_propagation == "independent" and cross_edge_density != 1:
+            raise ValueError("跨药边密度消融需要 cross_propagation: joint")
+        if type(cross_edge_seed) is not int or cross_edge_seed < 0:
+            raise ValueError("cross_edge_seed 必须是非负整数")
         self.cross_propagation = cross_propagation
+        self.cross_edge_density = cross_edge_density
+        self.cross_edge_seed = cross_edge_seed
         self.atom_encoder = nn.Sequential(
             nn.Linear(atom_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
@@ -123,19 +133,29 @@ class MolBridge(nn.Module):
         self.key = nn.Linear(hidden_dim, hidden_dim)
         self.attention_scale = math.sqrt(hidden_dim)
 
-    def cross_messages(self, receivers: Tensor, senders: Tensor, sender_padding: Tensor) -> Tensor:
-        """在发送药物的真实原子上归一化，再聚合这些原子的当前表示。"""
+    def cross_messages(
+        self, receivers: Tensor, senders: Tensor, sender_padding: Tensor, edge_mask: Tensor | None = None,
+    ) -> Tensor:
+        """对每个接收原子，只在允许发送消息的真实原子间归一化。"""
         query = self.query(receivers)
         key = self.key(senders)
         scores = (query / self.attention_scale) @ key.transpose(-2, -1)
-        no_senders = sender_padding.all(dim=-1)[:, None, None]
-        scores.masked_fill_(sender_padding[:, None, :], float("-inf"))
+        blocked = sender_padding[:, None, :]
+        if edge_mask is not None:
+            blocked = blocked | ~edge_mask
+        no_senders = blocked.all(dim=-1, keepdim=True)
+        scores.masked_fill_(blocked, float("-inf"))
         # 允许整行没有发送原子，避免全 -inf 的 Softmax。
         scores.masked_fill_(no_senders, 0)
         return (scores.softmax(dim=-1) @ senders).masked_fill(no_senders, 0)
 
-    def _messages(self, drug: PaddedDrug, atoms: Tensor, senders: Tensor, source: PaddedDrug) -> Tensor:
-        return drug.bonds @ atoms + self.cross_messages(atoms, senders, source.padding_mask)
+    def _messages(
+        self, drug: PaddedDrug, atoms: Tensor, senders: Tensor, source: PaddedDrug, edge_mask: Tensor | None = None,
+    ) -> Tensor:
+        messages = drug.bonds @ atoms
+        if self.cross_edge_density == 0:
+            return messages
+        return messages + self.cross_messages(atoms, senders, source.padding_mask, edge_mask)
 
     def _bond_states(self, drug: PaddedDrug, atoms: Tensor) -> list[Tensor]:
         """每轮开始时的纯化学键状态，复用同轮的图细化层。"""
@@ -158,12 +178,14 @@ class MolBridge(nn.Module):
 
     def _joint_readout(
         self, left: PaddedDrug, left_atoms: Tensor, right: PaddedDrug, right_atoms: Tensor,
+        left_edges: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """每轮先计算两个方向的消息，再同步更新两侧。"""
+        right_edges = None if left_edges is None else left_edges.transpose(-2, -1)
         left_multiscale, right_multiscale = left_atoms, right_atoms
         for block in self.blocks:
-            left_messages = self._messages(left, left_atoms, right_atoms, right)
-            right_messages = self._messages(right, right_atoms, left_atoms, left)
+            left_messages = self._messages(left, left_atoms, right_atoms, right, left_edges)
+            right_messages = self._messages(right, right_atoms, left_atoms, left, right_edges)
             left_atoms = block(left_atoms, left_messages, left.real_indices)
             right_atoms = block(right_atoms, right_messages, right.real_indices)
             left_multiscale = left_multiscale + left_atoms
@@ -181,7 +203,19 @@ class MolBridge(nn.Module):
             left_features = self._directed_readout(left, left_atoms, right, right_states)
             right_features = self._directed_readout(right, right_atoms, left, left_states)
         else:
-            left_features, right_features = self._joint_readout(left, left_atoms, right, right_atoms)
+            left_edges = None
+            if 0 < self.cross_edge_density < 1:
+                selection = batch.cross_edges
+                if (selection is None or selection.density != self.cross_edge_density
+                        or selection.seed != self.cross_edge_seed):
+                    raise ValueError("稀疏传播需要按相同密度和种子组批")
+                # 每对坐标只存一次，另一方向复用转置后的掩码。
+                left_edges = torch.zeros(
+                    (len(left_atoms), left_atoms.size(1), right_atoms.size(1)),
+                    dtype=torch.bool, device=left_atoms.device,
+                )
+                left_edges[tuple(selection.indices)] = True
+            left_features, right_features = self._joint_readout(left, left_atoms, right, right_atoms, left_edges)
 
         left_readout = left_features.masked_fill(left.padding_mask.unsqueeze(-1), 0).sum(dim=1)
         right_readout = right_features.masked_fill(right.padding_mask.unsqueeze(-1), 0).sum(dim=1)

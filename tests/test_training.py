@@ -17,6 +17,7 @@ import yaml
 from main import main
 from method.data import collate_pairs, molecule_graph, read_pairs
 from method.model import MolBridge
+from method.topology import analyze_deng
 from method.train import learning_rate, train, train_epoch
 
 
@@ -108,6 +109,47 @@ class TrainingPipelineTest(unittest.TestCase):
             replay, = output.glob("eval-*")
             for name in ("metrics.json", "test_predictions.csv"):
                 self.assertEqual((replay / name).read_bytes(), (output / name).read_bytes())
+
+    def test_sparse_joint_training_checkpoint_replay_and_topology(self):
+        config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yml").read_text())
+        config.update(device="cpu")
+        config["datasets"]["Deng"].update(num_classes=2, folds=[0])
+        config["model"].update(hidden_dim=8, classifier_dim=8, ffn_dim=16, num_layers=3, dropout=0,
+                               cross_propagation="joint", cross_edge_density=0.2, cross_edge_seed=7)
+        config["training"].update(epochs=1, warmup_epochs=0, batch_size=2)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            data = root / "data"
+            fold = data / "Deng" / "0"
+            fold.mkdir(parents=True)
+            rows = "smile_1,smile_2,label\nCCCCCC,CCNO,0\nCC,CCC,1\nC,C,0\n"
+            for split in ("train", "val", "test"):
+                (fold / f"{split}.csv").write_text(rows, encoding="utf-8")
+            config_path = root / "config.yml"
+            config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+            with patch.object(sys, "argv", ["main.py", "--config", str(config_path)]), redirect_stdout(io.StringIO()):
+                main()
+
+            output, = (root / "runs").glob("Deng-*/fold-0")
+            saved = torch.load(output / "best.pt", map_location="cpu", weights_only=True)
+            self.assertEqual(saved["model_args"]["cross_edge_density"], 0.2)
+            self.assertEqual(saved["model_args"]["cross_edge_seed"], 7)
+            # 重评文件的模型配置来自权重，当前配置的默认密度和边序无法覆盖它。
+            config["model"].update(cross_edge_density=1.0, cross_edge_seed=42)
+            config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+            command = ["main.py", "--config", str(config_path), "--evaluate", str(output / "best.pt")]
+            with patch.object(sys, "argv", command), redirect_stdout(io.StringIO()):
+                main()
+            replay, = output.glob("eval-*")
+            for name in ("metrics.json", "test_predictions.csv"):
+                self.assertEqual((replay / name).read_bytes(), (output / name).read_bytes())
+
+            topology = analyze_deng(data, [0], [0.0, 0.2, 1.0], saved["model_args"]["cross_edge_seed"])
+            metrics = json.loads((output / "metrics.json").read_text(encoding="utf-8"))
+            full = topology["densities"][1.0]["folds"][0]
+            self.assertEqual(full["test_sha256"], metrics["split_sha256"]["test"])
+            self.assertEqual(full["metrics"]["coverage_round_1"], {"mean": 1.0, "undefined_pairs": 0})
+            self.assertEqual(full["metrics"]["shortened_ratio"]["undefined_pairs"], 1)
 
     def test_label_subset_mapping_follows_config_order(self):
         with tempfile.TemporaryDirectory() as work:
@@ -224,6 +266,7 @@ class TrainingStrategyTest(unittest.TestCase):
         self.assertEqual(config["model"], {
             "hidden_dim": 256, "classifier_dim": 256, "ffn_dim": 2048,
             "num_layers": 3, "dropout": 0.1, "cross_propagation": "independent",
+            "cross_edge_density": 1.0, "cross_edge_seed": 42,
         })
 
     def test_c24_learning_rate_and_short_runs(self):

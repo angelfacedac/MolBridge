@@ -51,6 +51,22 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt --device cpu
 
 在原运行目录旁重评时，默认读取 `run.json` 记录的数据目录。移动数据后可以用 `--config` 指定新位置。权重旁有 `split_hashes.json` 时，程序会先核验全部测试文件。单独复制的权重也可通过配置指定数据，实际读取的 SHA-256 会写入 `metrics.json`。
 
+## OPT-005/2/AN-001 跨药边密度消融
+
+在实验配置中设置 `model.cross_propagation: joint`，并将 `model.cross_edge_density` 设为
+`0`、`0.01`、`0.05`、`0.2` 或 `0.5`。每个药对按 `model.cross_edge_seed` 固定随机边序，
+按密度向上取整保留双向边。在每轮传播中，仅对保留的跨药邻居做 Softmax。
+`0` 只传化学键消息，`1.0` 为 OPT-005/2 全连。手动打包稀疏档时，向
+`DrugPairBatch.from_pairs` 传入与模型相同的 `cross_edge_density` 和 `cross_edge_seed`。
+
+```bash
+python -m method.topology --config config.yml --output topology.json
+```
+
+结构分析使用同一选边函数，默认在 Deng 的五个测试划分上统计五档和全连参照。JSON 中的
+比例以 `0–1` 表示，按药对计算后取折内平均，同时记录空分母的药对数及折间样本标准差。
+逐轮覆盖率反映相应传播轮数内能从对侧收到消息的原子比例。
+
 ## 默认训练配置（C24）
 
 默认在 Deng 的五次预设划分上训练 OPT-005/1，使用 C24 的 FP32、seed 42、AdamW、batch size 512、学习率峰值 0.005、weight decay 0.01 和梯度裁剪最大范数 1.0。每折训练 200 轮，早停关闭（`patience: 0`）。
