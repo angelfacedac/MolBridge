@@ -266,7 +266,7 @@ class TrainingStrategyTest(unittest.TestCase):
         self.assertEqual(config["model"], {
             "hidden_dim": 256, "classifier_dim": 256, "ffn_dim": 2048,
             "num_layers": 3, "dropout": 0.1, "cross_propagation": "independent",
-            "cross_edge_density": 1.0, "cross_edge_seed": 42,
+            "cross_edge_density": 1.0, "cross_edge_seed": 42, "cross_edge_selection": "random",
         })
 
     def test_c24_learning_rate_and_short_runs(self):

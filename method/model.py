@@ -1,6 +1,7 @@
 """MolBridge 的单向、双向跨药传播和多尺度读出。"""
 
 import math
+from fractions import Fraction
 from typing import NamedTuple
 
 import torch
@@ -17,6 +18,14 @@ class PaddedDrug(NamedTuple):
     bonds: Tensor
     padding_mask: Tensor
     real_indices: Tensor | None
+
+
+class TopKRound(NamedTuple):
+    """实际传播使用的跨药边及两侧各接收原子的保留权重和。"""
+
+    edges: Tensor
+    left_mass: Tensor
+    right_mass: Tensor
 
 
 def assemble_drugs(pairs: DrugPairBatch) -> tuple[PaddedDrug, PaddedDrug]:
@@ -98,6 +107,7 @@ class MolBridge(nn.Module):
         cross_propagation: str = "independent",
         cross_edge_density: float = 1.0,
         cross_edge_seed: int = 42,
+        cross_edge_selection: str = "random",
     ):
         super().__init__()
         if num_classes < 1 or num_layers < 1 or hidden_dim < 1:
@@ -106,13 +116,18 @@ class MolBridge(nn.Module):
             raise ValueError("cross_propagation 必须为 independent 或 joint")
         if not 0 <= cross_edge_density <= 1:
             raise ValueError("cross_edge_density 必须在 [0, 1] 内")
-        if cross_propagation == "independent" and cross_edge_density != 1:
+        if cross_edge_selection not in ("random", "topk"):
+            raise ValueError("cross_edge_selection 必须为 random 或 topk")
+        if cross_propagation == "independent" and (cross_edge_density != 1 or cross_edge_selection == "topk"):
             raise ValueError("跨药边密度消融需要 cross_propagation: joint")
         if type(cross_edge_seed) is not int or cross_edge_seed < 0:
             raise ValueError("cross_edge_seed 必须是非负整数")
         self.cross_propagation = cross_propagation
         self.cross_edge_density = cross_edge_density
         self.cross_edge_seed = cross_edge_seed
+        self.topk_density = (
+            Fraction(str(cross_edge_density)) if cross_edge_selection == "topk" and 0 < cross_edge_density < 1 else None
+        )
         self.atom_encoder = nn.Sequential(
             nn.Linear(atom_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
@@ -133,13 +148,16 @@ class MolBridge(nn.Module):
         self.key = nn.Linear(hidden_dim, hidden_dim)
         self.attention_scale = math.sqrt(hidden_dim)
 
+    def _cross_scores(self, receivers: Tensor, senders: Tensor) -> Tensor:
+        query = self.query(receivers)
+        key = self.key(senders)
+        return (query / self.attention_scale) @ key.transpose(-2, -1)
+
     def cross_messages(
         self, receivers: Tensor, senders: Tensor, sender_padding: Tensor, edge_mask: Tensor | None = None,
     ) -> Tensor:
         """对每个接收原子，只在允许发送消息的真实原子间归一化。"""
-        query = self.query(receivers)
-        key = self.key(senders)
-        scores = (query / self.attention_scale) @ key.transpose(-2, -1)
+        scores = self._cross_scores(receivers, senders)
         blocked = sender_padding[:, None, :]
         if edge_mask is not None:
             blocked = blocked | ~edge_mask
@@ -156,6 +174,31 @@ class MolBridge(nn.Module):
         if self.cross_edge_density == 0:
             return messages
         return messages + self.cross_messages(atoms, senders, source.padding_mask, edge_mask)
+
+    def _topk_messages(
+        self, left_atoms: Tensor, right_atoms: Tensor, left_padding: Tensor, right_padding: Tensor,
+        valid_edges: Tensor, edge_counts: Tensor, trace: list[TopKRound] | None,
+    ) -> tuple[Tensor, Tensor]:
+        """在全部真实发送原子上归一化，再用对称排序选出双向边。"""
+        left_weights = self._cross_scores(left_atoms, right_atoms).masked_fill(
+            right_padding[:, None, :], float("-inf"),
+        ).softmax(dim=-1)
+        right_weights = self._cross_scores(right_atoms, left_atoms).masked_fill(
+            left_padding[:, None, :], float("-inf"),
+        ).softmax(dim=-1)
+
+        # 边索引由硬排序决定。保留的权重继续参与反传，同分按原子索引排序。
+        with torch.no_grad():
+            scores = (left_weights + right_weights.transpose(-2, -1)) * 0.5
+            scores.masked_fill_(~valid_edges, float("-inf"))
+            ranked = scores.flatten(1).argsort(dim=1, descending=True, stable=True)
+            keep = torch.arange(ranked.size(1), device=ranked.device)[None, :] < edge_counts[:, None]
+            edges = torch.zeros_like(keep).scatter_(1, ranked, keep).view_as(scores)
+        left_weights = left_weights.masked_fill(~edges, 0)
+        right_weights = right_weights.masked_fill(~edges.transpose(-2, -1), 0)
+        if trace is not None:
+            trace.append(TopKRound(edges, left_weights.sum(dim=-1), right_weights.sum(dim=-1)))
+        return left_weights @ right_atoms, right_weights @ left_atoms
 
     def _bond_states(self, drug: PaddedDrug, atoms: Tensor) -> list[Tensor]:
         """每轮开始时的纯化学键状态，复用同轮的图细化层。"""
@@ -178,21 +221,41 @@ class MolBridge(nn.Module):
 
     def _joint_readout(
         self, left: PaddedDrug, left_atoms: Tensor, right: PaddedDrug, right_atoms: Tensor,
-        left_edges: Tensor | None = None,
+        left_edges: Tensor | None = None, trace: list[TopKRound] | None = None,
     ) -> tuple[Tensor, Tensor]:
         """每轮先计算两个方向的消息，再同步更新两侧。"""
         right_edges = None if left_edges is None else left_edges.transpose(-2, -1)
+        if self.topk_density is not None:
+            valid_edges = ~left.padding_mask[:, :, None] & ~right.padding_mask[:, None, :]
+            # 用整数计算 ceil，避免浮点乘法误多选一条边。
+            count = (~left.padding_mask).sum(dim=1) * (~right.padding_mask).sum(dim=1)
+            numerator, denominator = self.topk_density.as_integer_ratio()
+            largest_pair = left_atoms.size(1) * right_atoms.size(1)
+            if largest_pair * numerator + denominator - 1 <= torch.iinfo(torch.long).max:
+                edge_counts = (count * numerator + denominator - 1) // denominator
+            else:
+                edge_counts = count.new_tensor([math.ceil(self.topk_density * size) for size in count.tolist()])
+
         left_multiscale, right_multiscale = left_atoms, right_atoms
         for block in self.blocks:
-            left_messages = self._messages(left, left_atoms, right_atoms, right, left_edges)
-            right_messages = self._messages(right, right_atoms, left_atoms, left, right_edges)
+            if self.topk_density is None:
+                left_messages = self._messages(left, left_atoms, right_atoms, right, left_edges)
+                right_messages = self._messages(right, right_atoms, left_atoms, left, right_edges)
+            else:
+                left_cross, right_cross = self._topk_messages(
+                    left_atoms, right_atoms, left.padding_mask, right.padding_mask, valid_edges, edge_counts, trace,
+                )
+                left_messages = left.bonds @ left_atoms + left_cross
+                right_messages = right.bonds @ right_atoms + right_cross
             left_atoms = block(left_atoms, left_messages, left.real_indices)
             right_atoms = block(right_atoms, right_messages, right.real_indices)
             left_multiscale = left_multiscale + left_atoms
             right_multiscale = right_multiscale + right_atoms
         return left_multiscale, right_multiscale
 
-    def forward(self, batch: DrugPairBatch) -> Tensor:
+    def forward(self, batch: DrugPairBatch, *, trace: list[TopKRound] | None = None) -> Tensor:
+        if trace is not None and self.topk_density is None:
+            raise ValueError("逐轮结构统计需要 0 < cross_edge_density < 1 的 topk 模式")
         left, right = assemble_drugs(batch)
         left_atoms = self.atom_encoder(left.features)
         right_atoms = self.atom_encoder(right.features)
@@ -204,7 +267,7 @@ class MolBridge(nn.Module):
             right_features = self._directed_readout(right, right_atoms, left, left_states)
         else:
             left_edges = None
-            if 0 < self.cross_edge_density < 1:
+            if self.topk_density is None and 0 < self.cross_edge_density < 1:
                 selection = batch.cross_edges
                 if (selection is None or selection.density != self.cross_edge_density
                         or selection.seed != self.cross_edge_seed):
@@ -215,7 +278,9 @@ class MolBridge(nn.Module):
                     dtype=torch.bool, device=left_atoms.device,
                 )
                 left_edges[tuple(selection.indices)] = True
-            left_features, right_features = self._joint_readout(left, left_atoms, right, right_atoms, left_edges)
+            left_features, right_features = self._joint_readout(
+                left, left_atoms, right, right_atoms, left_edges, trace,
+            )
 
         left_readout = left_features.masked_fill(left.padding_mask.unsqueeze(-1), 0).sum(dim=1)
         right_readout = right_features.masked_fill(right.padding_mask.unsqueeze(-1), 0).sum(dim=1)

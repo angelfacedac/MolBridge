@@ -99,7 +99,9 @@ def collate_pairs(
 def make_loader(records, cache, settings, *, shuffle=False, model_args=None):
     dataset = DrugPairDataset(records, cache)
     model_args = model_args or {}
-    collate = partial(collate_pairs, cross_edge_density=model_args.get("cross_edge_density", 1.0),
+    # Top-K 在每轮传播时选边，数据组批只准备原子和化学键。
+    density = 1.0 if model_args.get("cross_edge_selection") == "topk" else model_args.get("cross_edge_density", 1.0)
+    collate = partial(collate_pairs, cross_edge_density=density,
                       cross_edge_seed=model_args.get("cross_edge_seed", 42))
     return DataLoader(dataset, batch_size=settings["batch_size"], shuffle=shuffle,
                       num_workers=settings["num_workers"], collate_fn=collate)

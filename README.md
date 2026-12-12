@@ -67,6 +67,19 @@ python -m method.topology --config config.yml --output topology.json
 比例以 `0–1` 表示，按药对计算后取折内平均，同时记录空分母的药对数及折间样本标准差。
 逐轮覆盖率反映相应传播轮数内能从对侧收到消息的原子比例。
 
+## OPT-005/2/AN-002 逐轮 Top-K 选边
+
+在实验配置中使用 `model.cross_propagation: joint` 和 `model.cross_edge_selection: topk`，
+将 `model.cross_edge_density` 分别设为 `0.01`、`0.05`、`0.2`、`0.5`、`0.8`。
+每轮先对全部真实候选邻居做 Softmax，再按双向权重的平均值选边。保留边使用各自方向的
+原权重，同步更新两侧后再重新选边。
+
+提供各折的 `best.pt` 可复算实际边集上的逐轮最短路、显式消息覆盖率和保留注意力权重和。
+
+```bash
+python -m method.topology --config config.yml --checkpoint runs/<运行目录>/fold-*/best.pt --device cuda:0 --output topology-topk.json
+```
+
 ## 默认训练配置（C24）
 
 默认在 Deng 的五次预设划分上训练 OPT-005/1，使用 C24 的 FP32、seed 42、AdamW、batch size 512、学习率峰值 0.005、weight decay 0.01 和梯度裁剪最大范数 1.0。每折训练 200 轮，早停关闭（`patience: 0`）。
