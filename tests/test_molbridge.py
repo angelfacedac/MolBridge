@@ -77,7 +77,12 @@ class MolBridgeTests(unittest.TestCase):
         query = torch.tensor([[[[1., 2.], [3., 1.]]]])
         padding = torch.tensor([[False, False]])
         outputs = torch.tensor([[[2., 4.], [5., 1.]]])
-        for readout, expected in (("sum", [[7., 5.], [7., 5.]]), ("product", [[17., 9.], [11., 6.]])):
+        cases = {
+            "sum": [[7., 5.], [7., 5.]],
+            "product": [[17., 9.], [11., 6.]],
+            "residual": [[11., 8.], [11., 8.]],
+        }
+        for readout, expected in cases.items():
             model = MolBridge(2, hidden_dim=2, num_heads=1, cross_attention_readout=readout)
             # 固定查询，只交换两个原子各自读到的向量。
             for z, result in zip((outputs, outputs.flip(1)), expected, strict=True):
@@ -105,12 +110,31 @@ class MolBridgeTests(unittest.TestCase):
         torch.testing.assert_close(query.grad, torch.tensor([[[[4., -6.], [4., -6.], [0., 0.]]]]))
         torch.testing.assert_close(source.grad, torch.tensor([[[[4., -3.], [4., -3.], [0., 0.]]]]))
 
+    def test_residual_adds_only_real_queries_and_their_direct_gradient(self):
+        baseline = self.make_model(readout="sum").double()
+        residual = self.make_model(readout="residual").double()
+        query = torch.randn(1, 4, 3, 8, dtype=torch.double, requires_grad=True)
+        source = torch.randn(1, 4, 2, 8, dtype=torch.double, requires_grad=True)
+        args = (query, source, torch.tensor([[False, False, True]]), torch.tensor([[False, False]]))
+
+        # 两版注意力参数相同，读出之差应恰好是四个尺度的真实查询之和。
+        extra = residual.cross_readout(*args) - baseline.cross_readout(*args)
+        torch.testing.assert_close(extra, query[:, :, :2].sum(dim=(1, 2)))
+
+        # 残差将上游梯度原样传给每个真实查询，不改变对侧梯度。
+        upstream = torch.randn_like(extra)
+        query_grad, source_grad = torch.autograd.grad(extra, (query, source), upstream)
+        expected = torch.zeros_like(query)
+        expected[:, :, :2] = upstream[:, None, None, :]
+        torch.testing.assert_close(query_grad, expected)
+        torch.testing.assert_close(source_grad, torch.zeros_like(source))
+
     def test_mixed_batch_padding_does_not_change_prediction(self):
         alone = DrugPairBatch.from_pairs([(self.drug_a, self.drug_b)])
         mixed = DrugPairBatch.from_pairs([
             (self.drug_a, self.drug_b), (molecule_graph("CCCCCO"), molecule_graph("CCCC")),
         ])
-        for mode, readout in product(("all", "same"), ("sum", "product")):
+        for mode, readout in product(("all", "same"), ("sum", "product", "residual")):
             with self.subTest(mode=mode, readout=readout), torch.inference_mode():
                 model = self.make_model(mode, readout).eval()
                 torch.testing.assert_close(model(alone), model(mixed)[:1], atol=1e-6, rtol=1e-5)
@@ -136,7 +160,7 @@ class MolBridgeTests(unittest.TestCase):
     def test_single_pair_gradients_and_identical_initialization(self):
         batch, labels = collate_pairs([(self.drug_a, self.drug_b, 2)])
         baseline = self.make_model().state_dict()
-        for mode, readout in product(("all", "same"), ("sum", "product")):
+        for mode, readout in product(("all", "same"), ("sum", "product", "residual")):
             with self.subTest(mode=mode, readout=readout):
                 model = self.make_model(mode, readout)
                 torch.testing.assert_close(model.state_dict(), baseline, rtol=0, atol=0)

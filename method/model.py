@@ -106,8 +106,8 @@ class MolBridge(nn.Module):
             raise ValueError("隐藏维度和头数须为正整数，且隐藏维度须能被头数整除")
         if cross_attention_scales not in ("all", "same"):
             raise ValueError("cross_attention_scales 必须为 all 或 same")
-        if cross_attention_readout not in ("sum", "product"):
-            raise ValueError("cross_attention_readout 必须为 sum 或 product")
+        if cross_attention_readout not in ("sum", "product", "residual"):
+            raise ValueError("cross_attention_readout 必须为 sum、product 或 residual")
         self.cross_attention_scales = cross_attention_scales
         self.cross_attention_readout = cross_attention_readout
 
@@ -156,9 +156,11 @@ class MolBridge(nn.Module):
         attended, _ = self.cross_attention(
             query=query, key=source, value=source, key_padding_mask=source_padding, need_weights=False,
         )
+        # query 是本侧原子在当前尺度的原始表示，attended 是它从对侧读到的向量。
         if self.cross_attention_readout == "product":
-            # 每个原子在当前尺度的原始表示，乘以它从对侧读到的向量。
             attended = query * attended
+        elif self.cross_attention_readout == "residual":
+            attended = query + attended
         attended = attended.masked_fill(query_padding[..., None], 0)
         return attended.reshape(batch_size, -1, hidden_dim).sum(dim=1)
 
