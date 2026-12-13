@@ -5,8 +5,18 @@ MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 C
 ## 模型如何计算
 
 1. RDKit 将分子转成原子特征和带自环的化学键图。75 维特征依次表示元素、度、隐式价、形式电荷、自由基电子、杂化、芳香性及氢数。每个分子保留全部原子，缓存原子特征与非零化学键坐标。数据加载器按药对紧凑拼接，返回 `pairs, labels`。
-2. `model(batch)` 根据药对边界在计算设备上生成稠密输入。单个药对也可用 `DrugPairBatch.from_pairs([(drug1, drug2)])` 打包。模型把原子投影成 Q 和 K，各头通过缩放点积和 softmax 得到它对各有效目标原子的边权。建图输入沿用原模型的 `detach()`。取各头均值作为学习图，用一个可学习的全局系数混合化学键图与学习图。
-3. 三层 MGRM 共用这张图。每层先做 `LayerNorm(H + A @ H)`，再做 `LayerNorm(Z + FFN(Z))`。将初始表示和各层输出相加，然后对真实原子求和。分类头用 LayerNorm 对每个药对的特征做归一化，尾批只有一个药对也可以训练。
+2. `model(batch)` 将两个分子的化学键图放在同一张块对角矩阵中。默认关闭学习图，两个分子共享参数，各自沿化学键传播。单个药对也可用 `DrugPairBatch.from_pairs([(drug1, drug2)])` 打包。
+3. 三层 MGRM 每层先做 `Z = LayerNorm(H + A @ H)`，再做 `LayerNorm(Z + FFN(Z))`。每个原子的初始表示和三层输出相加，得到四个尺度的汇总表示。
+4. 分别对两个分子的真实原子求和，得到 `r1` 和 `r2`。默认按 CSV 的 `smile_1`、`smile_2` 顺序拼接后分类。交换输入顺序会交换向量的前后两半，预测可能改变。
+
+在 [config.yml](config.yml) 中保持 `model.use_learned_graph: false`，用 `model.pair_readout` 切换读出方式。
+
+| 实验 | pair_readout | 分类器输入 | 默认维度 |
+|---|---|---|---:|
+| INV-001/OPT-000/3 | `sum` | `r1 + r2` | 256 |
+| INV-001/OPT-000/4（默认） | `concat` | `torch.cat((r1, r2), dim=-1)` | 512 |
+
+按默认维度，拼接使分类器第一层增加 65,536 个权重。旧配置或权重缺少 `pair_readout` 时沿用 `sum`。复跑完整 C24 时使用 `use_learned_graph: true` 和 `pair_readout: sum`。
 
 源码集中在 `method/`。根目录的 `data/` 存放实验数据，`method/data/` 提供原子编码、分子图和数据加载代码。
 
@@ -44,7 +54,7 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt --device cpu
 
 ## 默认训练配置（C24）
 
-默认训练 Deng 的五次预设划分，使用完整模型、FP32、seed 42、AdamW，batch size 512、学习率峰值 0.005、weight decay 0.01、梯度裁剪最大范数 1.0，总计 200 轮，早停关闭（`patience: 0`）。直接运行 `python main.py` 即可使用该配置。
+默认用 OPT-000/4 训练 Deng 的五次预设划分，使用 FP32、seed 42、AdamW，batch size 512、学习率峰值 0.005、weight decay 0.01、梯度裁剪最大范数 1.0，总计 200 轮，早停关闭（`patience: 0`）。直接运行 `python main.py` 即可使用该配置。
 
 学习率在每轮训练前设置。沿用 C24 搜索脚本的实际时序：第 1–5 轮从 0.001 线性升至 0.005，第 6 轮仍为 0.005，之后余弦下降，第 200 轮为 0。`warmup_epochs` 控制预热轮数，`clip_norm` 控制每批更新前的梯度裁剪。开启早停时，学习率仍按 `epochs` 的完整预算调度。
 
@@ -52,7 +62,7 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt --device cpu
 
 每次训练创建单独的 `runs/` 子目录。每折只用验证集 Macro-F1 选模，同分保留较早轮次。测试读取保存的 `best.pt`。Deng 和 Ryu 评估 test，inductive 分别评估 s1 和 s2。每次独立重评在权重旁新建 eval 目录。
 
-`run.json` 记录配置、实际折号、设备、PyTorch 版本和代码版本。各折目录包含切分哈希、训练曲线 CSV、最优权重、指标和逐样本预测。汇总报告逐折结果及等权平均。Macro-F1 按出现于真实或预测标签中的每个类别分别计算 F1 后取平均。
+`run.json` 记录配置、实际折号、设备、PyTorch 版本和代码版本。运行目录的 `config.yml` 保存命令行覆盖后实际生效的配置。各折目录包含切分哈希、训练曲线 CSV、最优权重、指标和逐样本预测。汇总报告逐折结果及等权平均。Macro-F1 按出现于真实或预测标签中的每个类别分别计算 F1 后取平均。
 
 测试预测 CSV 中的 `prob_0`、`prob_1` 等列存储对应标签的预测概率。测试指标中的 `macro_auroc` 和 `macro_aupr` 对测试集实际出现的类别做一对其余的等权平均，AUPR 使用 average precision。只有一个真实类别时两项记为 `null`，跨折平均使用有定义的折。
 

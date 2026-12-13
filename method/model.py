@@ -72,12 +72,16 @@ class MolBridge(nn.Module):
         dropout: float = 0.1,
         classifier_dim: int = 256,
         use_learned_graph: bool = True,
+        pair_readout: str = "sum",
     ):
         super().__init__()
         if num_classes < 1 or num_layers < 1:
             raise ValueError("类别数和图细化层数必须大于零")
         if hidden_dim < 1 or num_heads < 1 or hidden_dim % num_heads != 0:
             raise ValueError("隐藏维度和头数须为正整数，且隐藏维度须能被头数整除")
+        if pair_readout not in ("sum", "concat"):
+            raise ValueError("pair_readout 必须为 sum 或 concat")
+        self.pair_readout = pair_readout
         self.use_learned_graph = use_learned_graph
         self.atom_encoder = nn.Sequential(
             nn.Linear(atom_dim, hidden_dim),
@@ -100,8 +104,9 @@ class MolBridge(nn.Module):
         self.blocks = nn.ModuleList(
             GraphRefinementBlock(hidden_dim, ffn_dim, dropout) for _ in range(num_layers)
         )
+        pair_dim = 2 * hidden_dim if pair_readout == "concat" else hidden_dim
         self.classifier = nn.Sequential(
-            nn.Linear(hidden_dim, classifier_dim),
+            nn.Linear(pair_dim, classifier_dim),
             nn.ReLU(),
             nn.LayerNorm(classifier_dim),
             nn.Dropout(dropout),
@@ -133,6 +138,20 @@ class MolBridge(nn.Module):
         padded_edges = padding_mask.unsqueeze(1) | padding_mask.unsqueeze(2)
         return adjacency.masked_fill(padded_edges, 0)
 
+    def pool_pair(self, atoms: Tensor, padding_mask: Tensor, batch: DrugPairBatch) -> Tensor:
+        """对多尺度原子表示求和，concat 按输入顺序拼接两个分子向量。"""
+        if self.pair_readout == "sum":
+            return atoms.masked_fill(padding_mask.unsqueeze(-1), 0).sum(dim=1)
+
+        # 右分子在整批中的起点减去药对起点，得到左分子的原子数。
+        left_lengths = batch.split - batch.pair_ptr[:-1]
+        positions = torch.arange(atoms.size(1), device=atoms.device)
+        is_left = positions[None, :] < left_lengths[:, None]
+        is_right = ~is_left & ~padding_mask
+        left = atoms.masked_fill(~is_left.unsqueeze(-1), 0).sum(dim=1)
+        right = atoms.masked_fill(~is_right.unsqueeze(-1), 0).sum(dim=1)
+        return torch.cat((left, right), dim=-1)
+
     def forward(self, batch: DrugPairBatch) -> Tensor:
         """对一批药对建图、传播并分类，返回每个药对的类别分数。"""
         atom_features, bonds, padding_mask, flat_atom = assemble_pair(batch)
@@ -147,5 +166,5 @@ class MolBridge(nn.Module):
         for block in self.blocks:
             atoms = block(atoms, adjacency, real_indices)
             multiscale = multiscale + atoms
-        pair_features = multiscale.masked_fill(padding_mask.unsqueeze(-1), 0).sum(dim=1)
+        pair_features = self.pool_pair(multiscale, padding_mask, batch)
         return self.classifier(pair_features)

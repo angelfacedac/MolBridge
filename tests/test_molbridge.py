@@ -40,7 +40,7 @@ class MolBridgeTests(unittest.TestCase):
         small, large = molecule_graph("N"), molecule_graph("CCCO")
         pairs, labels = collate_pairs([(small, large, 1), (large, small, 2)])
         self.assertEqual(pairs.pair_ptr.tolist(), [0, 5, 10])
-        self.assertEqual(pairs.split, (1, 9))
+        self.assertEqual(pairs.split.tolist(), [1, 9])
         self.assertEqual(labels.tolist(), [1, 2])
         features, bonds, padding, _ = assemble_pair(pairs)
         self.assertEqual(features.shape, (2, 5, 75))
@@ -124,6 +124,58 @@ class MolBridgeTests(unittest.TestCase):
         for (name, parameter), expected_parameter in zip(model.named_parameters(), reference.parameters()):
             with self.subTest(parameter=name):
                 torch.testing.assert_close(parameter.grad, expected_parameter.grad, rtol=1e-5, atol=1e-6)
+
+    def test_concat_matches_independent_molecules_and_gradients(self):
+        """对照逐个分子独立传播、分别求和再拼接，覆盖变长、交换顺序与相同分子。"""
+        args = dict(self.model_args, num_layers=3, use_learned_graph=False)
+        model = MolBridge(**args, pair_readout="concat").eval()
+        reference = deepcopy(model)
+        left, right = molecule_graph("N"), molecule_graph("CCCCO")
+        samples = [(left, right, 0), (right, left, 1), self.pair, (left, left, 2)]
+        pairs, labels = collate_pairs(samples)
+
+        def encode(graph):
+            atoms = reference.atom_encoder(graph.features)
+            states = [atoms]
+            for block in reference.blocks:
+                atoms = block(atoms, graph.bonds)
+                states.append(atoms)
+            return torch.stack(states).sum(dim=(0, 1))
+
+        pooled = torch.stack([torch.cat((encode(a), encode(b))) for a, b, _ in samples])
+        expected = reference.classifier(pooled)
+        inputs = []
+        handle = model.classifier.register_forward_pre_hook(
+            lambda _, args: inputs.append(args[0].detach())
+        )
+        self.addCleanup(handle.remove)
+        actual = model(pairs)
+        torch.testing.assert_close(inputs[0], pooled, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+        single, _ = collate_pairs([self.pair])
+        torch.testing.assert_close(model(single)[0], actual[2], rtol=1e-5, atol=1e-5)
+
+        batch_loss(actual, labels).backward()
+        batch_loss(expected, labels).backward()
+        for (name, parameter), other in zip(model.named_parameters(), reference.parameters()):
+            with self.subTest(parameter=name):
+                self.assertIsNotNone(parameter.grad)
+                torch.testing.assert_close(parameter.grad, other.grad, rtol=1e-5, atol=1e-6)
+
+    def test_concat_preserves_backbone_and_only_widens_classifier_input(self):
+        """相同种子下，/3 和 /4 的编码器与三轮 MGRM 初值完全一致。"""
+        args = dict(self.model_args, num_layers=3, use_learned_graph=False)
+        torch.manual_seed(42)
+        summed = MolBridge(**args, pair_readout="sum")
+        torch.manual_seed(42)
+        concat = MolBridge(**args, pair_readout="concat")
+        for name, weight in summed.state_dict().items():
+            if not name.startswith("classifier."):
+                torch.testing.assert_close(concat.state_dict()[name], weight, rtol=0, atol=0)
+        self.assertEqual(summed.classifier[0].in_features, 8)
+        self.assertEqual(concat.classifier[0].in_features, 16)
+        with self.assertRaisesRegex(ValueError, "pair_readout"):
+            MolBridge(**args, pair_readout="invalid")
 
     def test_qk_matches_multihead_attention_weights(self):
         """相同 Q/K 参数下，对照 PyTorch 的多头边权，覆盖补位和训练时的 dropout。"""

@@ -33,7 +33,10 @@ class TrainingPipelineTest(unittest.TestCase):
     def test_bond_only_checkpoint_and_independent_evaluation(self):
         self._check_checkpoint_evaluation(use_learned_graph=False)
 
-    def _check_checkpoint_evaluation(self, *, use_learned_graph):
+    def test_concat_checkpoint_and_independent_evaluation(self):
+        self._check_checkpoint_evaluation(use_learned_graph=False, pair_readout="concat")
+
+    def _check_checkpoint_evaluation(self, *, use_learned_graph, pair_readout="sum"):
         pairs = [("CO", "N", 0), ("C", "CC", 1), ("CN", "O", 0)]
         splits = {
             "train": pairs,
@@ -47,7 +50,8 @@ class TrainingPipelineTest(unittest.TestCase):
             "data_root": "data", "output_root": "runs", "device": "cpu", "dataset": "tiny",
             "datasets": {"tiny": {"num_classes": 2, "folds": [0], "test_splits": test_splits}},
             "model": {"hidden_dim": 8, "classifier_dim": 8, "ffn_dim": 16,
-                      "num_layers": 1, "num_heads": 2, "dropout": 0, "use_learned_graph": use_learned_graph},
+                      "num_layers": 1, "num_heads": 2, "dropout": 0,
+                      "use_learned_graph": use_learned_graph, "pair_readout": pair_readout},
             "training": {"seed": 42, "batch_size": 2, "num_workers": 0, "lr": 0.001,
                          "weight_decay": 0, "clip_norm": 1.0, "epochs": 3, "warmup_epochs": 1, "patience": 0},
         }
@@ -88,6 +92,9 @@ class TrainingPipelineTest(unittest.TestCase):
 
             output, = (root / "runs").glob("*/fold-0")
             saved = torch.load(output / "best.pt", map_location="cpu", weights_only=True)
+            effective = yaml.safe_load((output.parent / "config.yml").read_text(encoding="utf-8"))
+            self.assertEqual(effective["model"], config["model"])
+            self.assertEqual(saved["model_args"]["pair_readout"], pair_readout)
             self.assertIs(saved["model_args"]["use_learned_graph"], use_learned_graph)
             self.assertEqual("edge_qk.weight" in saved["weights"], use_learned_graph)
             history = read_rows(output / "history.csv")
@@ -122,7 +129,7 @@ class TrainingPipelineTest(unittest.TestCase):
 
 
 class TrainingStrategyTest(unittest.TestCase):
-    def test_default_config_matches_c24(self):
+    def test_default_config_uses_concat_with_c24_training(self):
         config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yml").read_text())
         self.assertEqual(config["dataset"], "Deng")
         self.assertEqual(config["datasets"]["Deng"]["folds"], [0, 1, 2, 3, 4])
@@ -133,7 +140,8 @@ class TrainingStrategyTest(unittest.TestCase):
         })
         self.assertEqual(config["model"], {
             "hidden_dim": 256, "classifier_dim": 256, "ffn_dim": 2048,
-            "num_layers": 3, "num_heads": 4, "dropout": 0.1, "use_learned_graph": True,
+            "num_layers": 3, "num_heads": 4, "dropout": 0.1, "use_learned_graph": False,
+            "pair_readout": "concat",
         })
 
     def test_c24_learning_rate_and_short_runs(self):
