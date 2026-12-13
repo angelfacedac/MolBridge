@@ -40,6 +40,13 @@ def batch_loss(scores, labels):
     return F.cross_entropy(scores, labels)
 
 
+def structure_loss(predicted, targets):
+    """每个原子按元素求和，再对真实原子和传播轮次取平均。"""
+    targets = targets[:, :predicted.size(1)]
+    errors = F.smooth_l1_loss(predicted, targets, beta=1.0, reduction="none")
+    return errors.sum(dim=-1).mean()
+
+
 def learning_rate(epoch, *, peak_lr, epochs, warmup_epochs):
     """轮号从 1 开始，沿用 C24 搜索时实际执行的预热和余弦时序。"""
     if epoch <= warmup_epochs:
@@ -52,19 +59,26 @@ def learning_rate(epoch, *, peak_lr, epochs, warmup_epochs):
     return peak_lr * 0.5 * (1 + math.cos(angle))
 
 
-def train_epoch(model, loader, optimizer, device, *, clip_norm):
+def train_epoch(model, loader, optimizer, device, *, clip_norm, structure_weight=0.0):
     model.train()
-    total_loss = 0.0
-    for pairs, labels in loader:
+    totals = torch.zeros(3, device=device, dtype=torch.float64)
+    for pairs, labels, *extra in loader:
         pairs, labels = pairs.to(device), labels.to(device)
         optimizer.zero_grad(set_to_none=True)
-        scores = model(pairs)
-        loss = batch_loss(scores, labels)
+        if structure_weight:
+            targets, = extra
+            scores, counts = model(pairs, predict_structure=True)
+            auxiliary = structure_loss(counts, targets.to(device))
+        else:
+            scores = model(pairs)
+            auxiliary = scores.new_zeros(())
+        ddi = batch_loss(scores, labels)
+        loss = ddi + structure_weight * auxiliary
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), clip_norm, error_if_nonfinite=True)
         optimizer.step()
-        total_loss += loss.item() * len(labels)
-    return total_loss / len(loader.dataset)
+        totals += torch.stack((loss, ddi, auxiliary)).detach().double() * len(labels)
+    return (totals / len(loader.dataset)).tolist()
 
 
 @torch.inference_mode()
@@ -139,7 +153,9 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
 def train_fold(config, dataset, fold, data_root, directory, device):
     spec = config["datasets"][dataset]
     settings = config["training"]
-    model_args = {**config["model"], "num_classes": spec["num_classes"]}
+    structure_weight = settings.get("structure_weight", 0.0)
+    model_args = {**config["model"], "num_classes": spec["num_classes"],
+                  "structure_supervision": structure_weight > 0}
     random.seed(settings["seed"])
     np.random.seed(settings["seed"])
     torch.manual_seed(settings["seed"])
@@ -148,7 +164,7 @@ def train_fold(config, dataset, fold, data_root, directory, device):
     folder = data_root / source / str(fold)
     records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"],
                                     labels=labels)
-    train_loader = make_loader(records["train"], cache, settings, shuffle=True)
+    train_loader = make_loader(records["train"], cache, settings, shuffle=True, with_structure=structure_weight > 0)
     valid_loader = make_loader(records["val"], cache, settings)
     model = MolBridge(**model_args).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings["lr"], weight_decay=settings["weight_decay"])
@@ -158,18 +174,20 @@ def train_fold(config, dataset, fold, data_root, directory, device):
     write_json(directory / "split_hashes.json", hashes)
     with (directory / "history.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["epoch", "lr", "train_loss", "val_loss", "val_accuracy", "val_macro_f1"])
+        writer.writerow(["epoch", "lr", "train_loss", "val_loss", "val_accuracy", "val_macro_f1",
+                         "train_ddi_loss", "train_structure_loss"])
         for epoch in range(1, settings["epochs"] + 1):
             lr = learning_rate(epoch, peak_lr=settings["lr"], epochs=settings["epochs"],
                                warmup_epochs=settings["warmup_epochs"])
             for group in optimizer.param_groups:
                 group["lr"] = lr
-            loss = train_epoch(model, train_loader, optimizer, device, clip_norm=settings["clip_norm"])
+            loss, ddi, auxiliary = train_epoch(model, train_loader, optimizer, device,
+                                               clip_norm=settings["clip_norm"], structure_weight=structure_weight)
             metrics, _, _ = evaluate(model, valid_loader, device)
             if not all(math.isfinite(value) for value in [loss, *metrics.values()]):
                 raise FloatingPointError("训练或验证指标出现非有限值。")
             score = metrics["macro_f1"]
-            writer.writerow([epoch, lr, loss, metrics["loss"], metrics["accuracy"], score])
+            writer.writerow([epoch, lr, loss, metrics["loss"], metrics["accuracy"], score, ddi, auxiliary])
             stream.flush()
             print(f"fold={fold} epoch={epoch} lr={lr:.6g} train_loss={loss:.4f} val_macro_f1={score:.4f}", flush=True)
             if score > best_f1:
@@ -209,6 +227,9 @@ def train(config, dataset, folds, data_root, output_root, device):
         raise ValueError("epochs 和 batch_size 必须为正数，patience 必须为非负数。")
     if not 0 <= settings["warmup_epochs"] < settings["epochs"]:
         raise ValueError("warmup_epochs 必须非负且小于 epochs。")
+    structure_weight = settings.get("structure_weight", 0.0)
+    if not math.isfinite(structure_weight) or structure_weight < 0:
+        raise ValueError("structure_weight 必须为有限非负数。")
     if (not all(math.isfinite(settings[key]) for key in ("lr", "weight_decay", "clip_norm"))
             or settings["lr"] <= 0 or settings["weight_decay"] < 0 or settings["clip_norm"] <= 0):
         raise ValueError("lr 和 clip_norm 必须为有限正数，weight_decay 必须为有限非负数。")

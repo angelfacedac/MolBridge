@@ -14,8 +14,8 @@ from .molecule import MoleculeEdges, molecule_graph
 
 CACHE_FILENAME = "molecule_cache.pt"
 # 原子编码、原子顺序或存储格式改变时递增。
-CACHE_VERSION = 1
-GraphTensors = tuple[Tensor, Tensor, Tensor]
+CACHE_VERSION = 2
+GraphTensors = tuple[Tensor, Tensor, Tensor, Tensor]
 
 
 def _load_cache(path: Path, version: tuple[int, str]) -> dict[str, GraphTensors]:
@@ -54,7 +54,7 @@ def prepare_molecule_cache(data_root: Path, smiles: Iterable[str]) -> dict[str, 
         for value in missing:
             try:
                 graph = molecule_graph(value).to_edges()
-                molecules[value] = (graph.features, graph.bond_index, graph.bond_weight)
+                molecules[value] = (graph.features, graph.bond_index, graph.bond_weight, graph.hop_counts)
             except (ValueError, RuntimeError) as exc:
                 raise ValueError(f"无效 SMILES {value!r}：{exc}") from exc
         if missing:

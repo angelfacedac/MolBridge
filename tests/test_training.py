@@ -93,6 +93,12 @@ class TrainingPipelineTest(unittest.TestCase):
             self.assertEqual(checkpoint["model_args"]["num_classes"], 4)
             self.assertEqual(checkpoint["model_args"]["cross_attention_scales"], "all")
             self.assertEqual(checkpoint["model_args"]["cross_attention_readout"], "residual")
+            self.assertTrue(checkpoint["model_args"]["structure_supervision"])
+            self.assertIn("structure_head.projection.weight", checkpoint["weights"])
+            row, = read_rows(output / "history.csv")
+            self.assertGreater(float(row["train_structure_loss"]), 0)
+            self.assertAlmostEqual(float(row["train_loss"]),
+                                   float(row["train_ddi_loss"]) + 0.1 * float(row["train_structure_loss"]), places=5)
             report = json.loads((output / "metrics.json").read_text(encoding="utf-8"))
             self.assertEqual(report["labels"], [0, 8, 12, 38])
             self.assertIsNotNone(report["scores"]["test"]["macro_aupr"])
@@ -144,9 +150,10 @@ class TrainingPipelineTest(unittest.TestCase):
         epoch_classes = iter([0, 0, 1])
         observed_learning_rates = []
 
-        def train_with_distinct_predictions(model, loader, optimizer, device, *, clip_norm):
+        def train_with_distinct_predictions(model, loader, optimizer, device, *, clip_norm, structure_weight):
             observed_learning_rates.append(optimizer.param_groups[0]["lr"])
             self.assertEqual(clip_norm, config["training"]["clip_norm"])
+            self.assertEqual(structure_weight, 0)
             loss = train_epoch(model, loader, optimizer, device, clip_norm=clip_norm)
             # 仅固定这三轮的输出类别，真实的验证指标、选模、保存和重载全部照常执行。
             head = model.classifier[-1]
@@ -218,7 +225,7 @@ class TrainingStrategyTest(unittest.TestCase):
         self.assertEqual(config["dataset"], "Deng")
         self.assertEqual(config["datasets"]["Deng"]["folds"], [0, 1, 2, 3, 4])
         self.assertEqual(config["training"], {
-            "seed": 42, "batch_size": 512, "num_workers": 0, "lr": 0.005,
+            "seed": 42, "structure_weight": 0.1, "batch_size": 512, "num_workers": 0, "lr": 0.005,
             "weight_decay": 0.01, "clip_norm": 1.0, "epochs": 200,
             "warmup_epochs": 5, "patience": 0,
         })
@@ -254,7 +261,8 @@ class TrainingStrategyTest(unittest.TestCase):
         optimizer = torch.optim.AdamW(model.parameters(), lr=0.005, weight_decay=0.01)
         expected_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.005, weight_decay=0.01)
         torch.manual_seed(17)
-        actual_loss = train_epoch(model, loader, optimizer, "cpu", clip_norm=0.05)
+        actual_loss, ddi, auxiliary = train_epoch(model, loader, optimizer, "cpu", clip_norm=0.05)
+        self.assertEqual((ddi, auxiliary), (actual_loss, 0.0))
         torch.manual_seed(17)
         reference.train()
         expected_loss, original_norms = 0.0, []
@@ -289,7 +297,8 @@ class TrainingStrategyTest(unittest.TestCase):
         invalid_settings = [("epochs", 0), ("patience", -1), ("batch_size", 0),
                             ("warmup_epochs", -1), ("warmup_epochs", 200),
                             ("lr", 0), ("lr", float("nan")),
-                            ("weight_decay", -1), ("clip_norm", 0)]
+                            ("weight_decay", -1), ("clip_norm", 0),
+                            ("structure_weight", -0.1), ("structure_weight", float("nan"))]
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             for key, value in invalid_settings:

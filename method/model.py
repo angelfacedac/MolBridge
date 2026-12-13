@@ -5,7 +5,8 @@ from typing import NamedTuple
 import torch
 from torch import Tensor, nn
 
-from .data.molecule import ATOM_DIM
+from .data.features import ELEMENTS
+from .data.molecule import ATOM_DIM, MAX_HOPS
 from .data.pair import DrugPairBatch
 
 
@@ -83,6 +84,24 @@ class GraphRefinementBlock(nn.Module):
         return updated.new_zeros(flat_atoms.shape).index_copy_(0, real_indices, updated).view_as(atoms)
 
 
+class StructureHead(nn.Module):
+    """各轮共用元素计数的线性投影，每轮单独学习一个偏置。"""
+
+    def __init__(self, hidden_dim: int, num_layers: int):
+        super().__init__()
+        if not 1 <= num_layers <= MAX_HOPS:
+            raise ValueError(f"局部结构监督支持 1 至 {MAX_HOPS} 轮传播")
+        self.projection = nn.Linear(hidden_dim, len(ELEMENTS), bias=False)
+        self.bias = nn.Parameter(torch.zeros(num_layers, len(ELEMENTS)))
+
+    def forward(self, scales: Tensor, drug: PaddedDrug) -> Tensor:
+        # 跳过第 0 轮，转为 [真实原子, 传播轮次, 元素]。偏置沿原子维广播。
+        counts = self.projection(scales[:, 1:]).transpose(1, 2).flatten(0, 1)
+        if drug.real_indices is not None:
+            counts = counts.index_select(0, drug.real_indices)
+        return counts + self.bias
+
+
 class MolBridge(nn.Module):
     """保留两个分子的各轮原子表示，通过双向交叉注意力预测 DDI。"""
 
@@ -98,6 +117,7 @@ class MolBridge(nn.Module):
         classifier_dim: int = 256,
         cross_attention_scales: str = "all",
         cross_attention_readout: str = "sum",
+        structure_supervision: bool = False,
     ):
         super().__init__()
         if num_classes < 1 or num_layers < 1:
@@ -129,6 +149,11 @@ class MolBridge(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(classifier_dim, num_classes),
         )
+        self.structure_head = None
+        if structure_supervision:
+            # 在 CPU 上初始化辅助头，保持原有训练的组批和 dropout 随机序列。
+            with torch.random.fork_rng(devices=[]):
+                self.structure_head = StructureHead(hidden_dim, num_layers)
 
     def encode_scales(self, drug: PaddedDrug) -> Tensor:
         """沿本分子的化学键传播，保留 [批次, 尺度, 原子, 特征]。"""
@@ -164,10 +189,16 @@ class MolBridge(nn.Module):
         attended = attended.masked_fill(query_padding[..., None], 0)
         return attended.reshape(batch_size, -1, hidden_dim).sum(dim=1)
 
-    def forward(self, batch: DrugPairBatch) -> Tensor:
+    def forward(self, batch: DrugPairBatch, *, predict_structure: bool = False) -> Tensor | tuple[Tensor, Tensor]:
         left, right = assemble_drugs(batch)
         left_scales = self.encode_scales(left)
         right_scales = self.encode_scales(right)
         left_readout = self.cross_readout(left_scales, right_scales, left.padding_mask, right.padding_mask)
         right_readout = self.cross_readout(right_scales, left_scales, right.padding_mask, left.padding_mask)
-        return self.classifier(torch.cat((left_readout, right_readout), dim=-1))
+        scores = self.classifier(torch.cat((left_readout, right_readout), dim=-1))
+        if not predict_structure:
+            return scores
+        if self.structure_head is None:
+            raise ValueError("模型未启用局部结构监督")
+        counts = torch.cat((self.structure_head(left_scales, left), self.structure_head(right_scales, right)))
+        return scores, counts

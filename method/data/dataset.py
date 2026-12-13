@@ -91,7 +91,16 @@ def collate_pairs(
     return DrugPairBatch.from_pairs(pairs), labels
 
 
-def make_loader(records, cache, settings, *, shuffle=False):
+def collate_with_structure(samples):
+    """预测头依次输出整批左侧、整批右侧的真实原子，监督标签与之对齐。"""
+    pairs, labels = collate_pairs(samples)
+    left, right, _ = zip(*samples)
+    targets = torch.cat([mol.hop_counts for mol in (*left, *right)])
+    return pairs, labels, targets
+
+
+def make_loader(records, cache, settings, *, shuffle=False, with_structure=False):
     dataset = DrugPairDataset(records, cache)
     return DataLoader(dataset, batch_size=settings["batch_size"], shuffle=shuffle,
-                      num_workers=settings["num_workers"], collate_fn=collate_pairs)
+                      num_workers=settings["num_workers"],
+                      collate_fn=collate_with_structure if with_structure else collate_pairs)

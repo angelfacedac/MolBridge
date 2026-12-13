@@ -21,6 +21,7 @@ model:
 
 training:
   seed: 42
+  structure_weight: 0.1  # OPT-002/1 的逐跳元素计数损失权重，设为 0 可关闭辅助监督。
   # 保留完整分子后，一个 batch 的显存取决于其中最长药对。
   batch_size: 512
   num_workers: 0
