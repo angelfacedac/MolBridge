@@ -6,9 +6,17 @@ MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 C
 
 1. RDKit 将分子转成原子特征和带自环的化学键图。75 维特征依次表示元素、度、隐式价、形式电荷、自由基电子、杂化、芳香性及氢数。每个分子保留全部原子，缓存原子特征与非零化学键坐标。数据加载器按药对紧凑拼接，返回 `pairs, labels`。
 2. `model(batch)` 分别组装两侧分子的化学键图。沿用 OPT-000/3 的原子编码和三轮 MGRM，两侧共用参数。初始编码和每轮输出都保留为单独的原子表示。
-3. 将每侧的尺度和原子展平为一条序列。两个方向共用多头交叉注意力，以本侧序列作为 Query，以对侧序列作为 Key 和 Value。分别对两个方向的真实查询位置求和，按输入顺序拼接成药对向量后分类。
+3. 将每侧的尺度和原子展平为一条序列。两个方向共用多头交叉注意力，以本侧序列作为 Query，以对侧序列作为 Key 和 Value。
+4. 默认将每个位置进入注意力层前的表示 `h` 与其注意力输出 `z` 逐元素相乘。分别对两侧的真实原子和尺度求和，按输入顺序拼接两个分子向量后分类。
 
-在 [config.yml](config.yml) 中设置 `model.cross_attention_scales`。`all` 是 OPT-001/1，允许任意尺度配对。`same` 使用同一模型和分类头，让每个尺度只查询对侧的同一尺度。单药对可用 `DrugPairBatch.from_pairs([(drug1, drug2)])` 打包。
+在 [config.yml](config.yml) 中，两个实验都使用 `model.cross_attention_scales: all`，允许任意尺度配对。选填的 `same` 只允许同尺度配对。读出方式由 `model.cross_attention_readout` 控制。
+
+| 实验 | 读出配置 | 每侧分子向量 |
+|---|---|---|
+| INV-002/OPT-001/1 | `sum` | `sum(z)` |
+| INV-002/OPT-001/2（默认） | `product` | `sum(h * z)` |
+
+旧配置和旧权重未指定读出方式时沿用 `sum`。单药对可用 `DrugPairBatch.from_pairs([(drug1, drug2)])` 打包。
 
 源码集中在 `method/`。根目录的 `data/` 存放实验数据，`method/data/` 提供原子编码、分子图和数据加载代码。
 
@@ -46,7 +54,7 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt --device cpu
 
 ## 默认训练配置（C24）
 
-默认在 Deng 的五次预设划分上训练 OPT-001/1，使用 FP32、seed 42、AdamW，batch size 512、学习率峰值 0.005、weight decay 0.01、梯度裁剪最大范数 1.0，总计 200 轮，早停关闭（`patience: 0`）。直接运行 `python main.py` 即可使用该配置。
+默认在 Deng 的五次预设划分上训练 INV-002/OPT-001/2，使用 FP32、seed 42、AdamW，batch size 512、学习率峰值 0.005、weight decay 0.01、梯度裁剪最大范数 1.0，总计 200 轮，早停关闭（`patience: 0`）。直接运行 `python main.py` 即可使用该配置。
 
 学习率在每轮训练前设置。沿用 C24 搜索脚本的实际时序：第 1–5 轮从 0.001 线性升至 0.005，第 6 轮仍为 0.005，之后余弦下降，第 200 轮为 0。`warmup_epochs` 控制预热轮数，`clip_norm` 控制每批更新前的梯度裁剪。开启早停时，学习率仍按 `epochs` 的完整预算调度。
 

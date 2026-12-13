@@ -17,6 +17,7 @@ model:
   dropout: 0.1
   num_heads: 4
   cross_attention_scales: all  # all 匹配任意尺度，same 只匹配同一传播轮次。
+  cross_attention_readout: product  # OPT-001/2 逐元素相乘后求和，改为 sum 复现 OPT-001/1。
 
 training:
   seed: 42

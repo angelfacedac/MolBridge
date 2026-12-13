@@ -2,6 +2,8 @@
 
 import math
 import unittest
+from itertools import product
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -18,9 +20,9 @@ class MolBridgeTests(unittest.TestCase):
         self.drug_a = molecule_graph("CCO")
         self.drug_b = molecule_graph("CN")
 
-    def make_model(self, mode="all"):
+    def make_model(self, mode="all", readout="sum"):
         torch.manual_seed(19)
-        return MolBridge(**self.args, cross_attention_scales=mode)
+        return MolBridge(**self.args, cross_attention_scales=mode, cross_attention_readout=readout)
 
     def test_assembly_keeps_each_side_and_its_bond_weights(self):
         long_drug = molecule_graph("C" * 60)
@@ -71,14 +73,46 @@ class MolBridgeTests(unittest.TestCase):
                 actual = model.cross_readout(query, source, padding, padding)
                 torch.testing.assert_close(actual, expected[mode])
 
+    def test_only_product_readout_distinguishes_swapped_attention_outputs(self):
+        query = torch.tensor([[[[1., 2.], [3., 1.]]]])
+        padding = torch.tensor([[False, False]])
+        outputs = torch.tensor([[[2., 4.], [5., 1.]]])
+        for readout, expected in (("sum", [[7., 5.], [7., 5.]]), ("product", [[17., 9.], [11., 6.]])):
+            model = MolBridge(2, hidden_dim=2, num_heads=1, cross_attention_readout=readout)
+            # 固定查询，只交换两个原子各自读到的向量。
+            for z, result in zip((outputs, outputs.flip(1)), expected, strict=True):
+                with patch.object(model.cross_attention, "forward", return_value=(z, None)):
+                    actual = model.cross_readout(query, query, padding, padding)
+                torch.testing.assert_close(actual, torch.tensor([result]))
+
+    def test_product_readout_direct_gradient_and_padding(self):
+        model = MolBridge(2, hidden_dim=2, num_heads=1, cross_attention_readout="product")
+        attention = model.cross_attention
+        # 令 Q、K 为零，使注意力输出与查询无关，单独检查乘法传给查询的梯度。
+        with torch.no_grad():
+            attention.in_proj_weight.zero_()
+            attention.in_proj_weight[4:].copy_(torch.eye(2))
+            attention.in_proj_bias.zero_()
+            attention.out_proj.weight.copy_(torch.diag(torch.tensor([2., -1.])))
+            attention.out_proj.bias.zero_()
+        query = torch.tensor([[[[1., 2.], [3., 1.], [99., 99.]]]], requires_grad=True)
+        source = torch.tensor([[[[1., 2.], [3., 4.], [99., 99.]]]], requires_grad=True)
+        padding = torch.tensor([[False, False, True]])
+        result = model.cross_readout(query, source, padding, padding)
+        # 每个查询读到 z = [4, -3]，上游梯度为 [1, 2]。
+        torch.testing.assert_close(result, torch.tensor([[16., -9.]]))
+        result.backward(torch.tensor([[1., 2.]]))
+        torch.testing.assert_close(query.grad, torch.tensor([[[[4., -6.], [4., -6.], [0., 0.]]]]))
+        torch.testing.assert_close(source.grad, torch.tensor([[[[4., -3.], [4., -3.], [0., 0.]]]]))
+
     def test_mixed_batch_padding_does_not_change_prediction(self):
         alone = DrugPairBatch.from_pairs([(self.drug_a, self.drug_b)])
         mixed = DrugPairBatch.from_pairs([
             (self.drug_a, self.drug_b), (molecule_graph("CCCCCO"), molecule_graph("CCCC")),
         ])
-        for mode in ("all", "same"):
-            with self.subTest(mode=mode), torch.inference_mode():
-                model = self.make_model(mode).eval()
+        for mode, readout in product(("all", "same"), ("sum", "product")):
+            with self.subTest(mode=mode, readout=readout), torch.inference_mode():
+                model = self.make_model(mode, readout).eval()
                 torch.testing.assert_close(model(alone), model(mixed)[:1], atol=1e-6, rtol=1e-5)
 
     def test_bidirectional_outputs_are_concatenated_in_drug_order(self):
@@ -101,11 +135,11 @@ class MolBridgeTests(unittest.TestCase):
 
     def test_single_pair_gradients_and_identical_initialization(self):
         batch, labels = collate_pairs([(self.drug_a, self.drug_b, 2)])
-        all_scales, same_scale = self.make_model("all"), self.make_model("same")
-        for name, value in all_scales.state_dict().items():
-            torch.testing.assert_close(value, same_scale.state_dict()[name], rtol=0, atol=0)
-        for model in (all_scales, same_scale):
-            with self.subTest(mode=model.cross_attention_scales):
+        baseline = self.make_model().state_dict()
+        for mode, readout in product(("all", "same"), ("sum", "product")):
+            with self.subTest(mode=mode, readout=readout):
+                model = self.make_model(mode, readout)
+                torch.testing.assert_close(model.state_dict(), baseline, rtol=0, atol=0)
                 scores = model(batch)
                 self.assertEqual(scores.shape, (1, 3))
                 batch_loss(scores, labels).backward()
@@ -118,3 +152,7 @@ class MolBridgeTests(unittest.TestCase):
     def test_invalid_scale_matching_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "cross_attention_scales"):
             self.make_model("other")
+
+    def test_invalid_readout_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "cross_attention_readout"):
+            self.make_model(readout="other")
