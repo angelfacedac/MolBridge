@@ -9,17 +9,13 @@ datasets:
   inductive: {num_classes: 86, folds: [0, 1, 2], test_splits: [s1, s2]}
 
 model:
+  name: drug_id  # INV-003/OPT-001/1。只从本折训练集建立药物 ID 表。
   hidden_dim: 256
   classifier_dim: 256
-  ffn_dim: 2048
-  num_layers: 3
-  num_heads: 4
   dropout: 0.1
-  use_learned_graph: true  # 设为 false 运行 w/o Aᵣ，传播只用带自环的化学键图。
 
 training:
   seed: 42
-  # 保留完整分子后，一个 batch 的显存取决于其中最长药对。
   batch_size: 512
   num_workers: 0
   lr: 0.005

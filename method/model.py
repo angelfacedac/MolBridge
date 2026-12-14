@@ -1,4 +1,4 @@
-"""MolBridge 的原子级联合图与多尺度图细化模型。"""
+"""仅使用药物 ID 的模型与 MolBridge 图模型。"""
 
 import math
 
@@ -7,6 +7,36 @@ from torch import Tensor, nn
 
 from .data.molecule import ATOM_DIM
 from .data.pair import DrugPairBatch
+
+
+def make_classifier(hidden_dim: int, classifier_dim: int, dropout: float, num_classes: int) -> nn.Sequential:
+    """两种模型沿用相同的药对分类头。"""
+    return nn.Sequential(
+        nn.Linear(hidden_dim, classifier_dim),
+        nn.ReLU(),
+        nn.LayerNorm(classifier_dim),
+        nn.Dropout(dropout),
+        nn.Linear(classifier_dim, num_classes),
+    )
+
+
+class DrugIDModel(nn.Module):
+    """INV-003/OPT-001/1。输入为形状 [药对数, 2] 的药物 ID。"""
+
+    def __init__(self, num_drugs: int, num_classes: int, hidden_dim: int = 256,
+                 classifier_dim: int = 256, dropout: float = 0.1):
+        super().__init__()
+        if min(num_drugs, num_classes, hidden_dim, classifier_dim) < 1:
+            raise ValueError("药物数、类别数和隐藏维度必须为正数")
+        # 第 0 行初始化为全零，反向传播时不更新。
+        self.drug_embedding = nn.Embedding(num_drugs + 1, hidden_dim, padding_idx=0)
+        self.classifier = make_classifier(hidden_dim, classifier_dim, dropout, num_classes)
+
+    def forward(self, pairs: Tensor) -> Tensor:
+        if pairs.ndim != 2 or pairs.size(1) != 2:
+            raise ValueError("每个药对需要两个药物 ID")
+        drug_vectors = self.drug_embedding(pairs)
+        return self.classifier(drug_vectors.sum(dim=1))
 
 
 def assemble_pair(pairs: DrugPairBatch) -> tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -100,13 +130,7 @@ class MolBridge(nn.Module):
         self.blocks = nn.ModuleList(
             GraphRefinementBlock(hidden_dim, ffn_dim, dropout) for _ in range(num_layers)
         )
-        self.classifier = nn.Sequential(
-            nn.Linear(hidden_dim, classifier_dim),
-            nn.ReLU(),
-            nn.LayerNorm(classifier_dim),
-            nn.Dropout(dropout),
-            nn.Linear(classifier_dim, num_classes),
-        )
+        self.classifier = make_classifier(hidden_dim, classifier_dim, dropout, num_classes)
 
     def joint_adjacency(self, atoms: Tensor, bonds: Tensor, padding_mask: Tensor) -> Tensor:
         """构造供所有图细化层共用的邻接矩阵。"""

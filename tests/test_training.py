@@ -122,7 +122,7 @@ class TrainingPipelineTest(unittest.TestCase):
 
 
 class TrainingStrategyTest(unittest.TestCase):
-    def test_default_config_matches_c24(self):
+    def test_default_config_uses_drug_ids_with_c24_training(self):
         config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yml").read_text())
         self.assertEqual(config["dataset"], "Deng")
         self.assertEqual(config["datasets"]["Deng"]["folds"], [0, 1, 2, 3, 4])
@@ -132,8 +132,7 @@ class TrainingStrategyTest(unittest.TestCase):
             "warmup_epochs": 5, "patience": 0,
         })
         self.assertEqual(config["model"], {
-            "hidden_dim": 256, "classifier_dim": 256, "ffn_dim": 2048,
-            "num_layers": 3, "num_heads": 4, "dropout": 0.1, "use_learned_graph": True,
+            "name": "drug_id", "hidden_dim": 256, "classifier_dim": 256, "dropout": 0.1,
         })
 
     def test_c24_learning_rate_and_short_runs(self):

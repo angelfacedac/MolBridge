@@ -6,6 +6,7 @@ import json
 import math
 import random
 import subprocess
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from statistics import mean
@@ -14,10 +15,11 @@ from tempfile import mkdtemp
 import numpy as np
 import torch
 import torch.nn.functional as F
+import yaml
 
-from .data import make_loader, prepare_molecule_cache, read_pairs
+from .data import build_drug_ids, make_id_loader, make_loader, prepare_molecule_cache, read_pairs
 from .metrics import classification_metrics, ranking_metrics, write_predictions
-from .model import MolBridge
+from .model import DrugIDModel, MolBridge
 
 
 def write_json(path, values):
@@ -94,10 +96,31 @@ def evaluate(model, loader, device, *, collect_probabilities=False):
     return metrics, predictions, probabilities
 
 
-def prepare_splits(data_root, folder, splits, num_classes):
-    records = {split: read_pairs(folder / f"{split}.csv", num_classes) for split in splits}
-    smiles = (smiles for rows in records.values() for first, second, _ in rows for smiles in (first, second))
-    return records, prepare_molecule_cache(data_root, smiles)
+def prepare_model_and_loaders(data_root, records, model_args, settings, *, drug_ids=None):
+    """每折只选一次输入方式，后续训练和评价共用同一套流程。"""
+    args = model_args.copy()
+    name = args.pop("name", "molbridge")  # 原图模型的配置和权重没有 name。
+    if name == "drug_id":
+        if drug_ids is None:
+            if "train" not in records:
+                raise ValueError("重评 ID 模型需要权重中保存的训练集药物 ID 表")
+            drug_ids = build_drug_ids(records["train"])
+        model = DrugIDModel(num_drugs=len(drug_ids), **args)
+        loaders = {
+            split: make_id_loader(rows, drug_ids, settings, shuffle=split == "train")
+            for split, rows in records.items()
+        }
+    elif name == "molbridge":
+        smiles = (s for rows in records.values() for a, b, _ in rows for s in (a, b))
+        cache = prepare_molecule_cache(data_root, smiles)
+        model = MolBridge(**args)
+        loaders = {
+            split: make_loader(rows, cache, settings, shuffle=split == "train")
+            for split, rows in records.items()
+        }
+    else:
+        raise ValueError(f"未知模型：{name}")
+    return model, loaders, drug_ids
 
 
 def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
@@ -112,17 +135,19 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
         for split, digest in hashes.items():
             if digest != expected.get(split):
                 raise ValueError(f"{folder / (split + '.csv')} 的 SHA-256 与 {hash_file} 记录不符。")
-    records, cache = prepare_splits(data_root, folder, saved["test_splits"], saved["model_args"]["num_classes"])
-    model = MolBridge(**saved["model_args"])
+    model_args = saved["model_args"]
+    records = {s: read_pairs(folder / f"{s}.csv", model_args["num_classes"]) for s in saved["test_splits"]}
+    model, loaders, _ = prepare_model_and_loaders(
+        data_root, records, model_args, saved, drug_ids=saved.get("drug_ids"),
+    )
     model.load_state_dict(saved["weights"])
     model.to(device)
     if output_dir is None:
         output_dir = Path(mkdtemp(prefix="eval-", dir=path.resolve().parent))
     results = {}
-    for split, rows in records.items():
-        loader = make_loader(rows, cache, saved)
+    for split, loader in loaders.items():
         results[split], predictions, probabilities = evaluate(model, loader, device, collect_probabilities=True)
-        write_predictions(output_dir / f"{split}_predictions.csv", loader.dataset.records, predictions, probabilities)
+        write_predictions(output_dir / f"{split}_predictions.csv", records[split], predictions, probabilities)
     write_json(output_dir / "metrics.json", {"epoch": saved["epoch"], "scores": results, "split_sha256": hashes})
     print(f"评估目录 {output_dir}\n{results}", flush=True)
     return results
@@ -136,10 +161,9 @@ def train_fold(config, dataset, fold, data_root, directory, device):
     np.random.seed(settings["seed"])
     torch.manual_seed(settings["seed"])
     folder = data_root / dataset / str(fold)
-    records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"])
-    train_loader = make_loader(records["train"], cache, settings, shuffle=True)
-    valid_loader = make_loader(records["val"], cache, settings)
-    model = MolBridge(**model_args).to(device)
+    records = {s: read_pairs(folder / f"{s}.csv", spec["num_classes"]) for s in ("train", "val")}
+    model, loaders, drug_ids = prepare_model_and_loaders(data_root, records, model_args, settings)
+    model.to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings["lr"], weight_decay=settings["weight_decay"])
     best_f1, best_epoch = -1.0, 0
     directory.mkdir()
@@ -153,8 +177,8 @@ def train_fold(config, dataset, fold, data_root, directory, device):
                                warmup_epochs=settings["warmup_epochs"])
             for group in optimizer.param_groups:
                 group["lr"] = lr
-            loss = train_epoch(model, train_loader, optimizer, device, clip_norm=settings["clip_norm"])
-            metrics, _, _ = evaluate(model, valid_loader, device)
+            loss = train_epoch(model, loaders["train"], optimizer, device, clip_norm=settings["clip_norm"])
+            metrics, _, _ = evaluate(model, loaders["val"], device)
             if not all(math.isfinite(value) for value in [loss, *metrics.values()]):
                 raise FloatingPointError("训练或验证指标出现非有限值。")
             score = metrics["macro_f1"]
@@ -169,13 +193,15 @@ def train_fold(config, dataset, fold, data_root, directory, device):
                     "test_splits": spec["test_splits"], "batch_size": settings["batch_size"],
                     "num_workers": settings["num_workers"],
                 }
+                if drug_ids is not None:
+                    saved["drug_ids"] = drug_ids
                 temporary = directory / "best.tmp"
                 torch.save(saved, temporary)
                 temporary.replace(directory / "best.pt")
             if settings["patience"] and epoch - best_epoch >= settings["patience"]:
                 break
     # 释放训练模型和优化器占用的显存，再加载验证集选中的权重。
-    del model, optimizer, train_loader, valid_loader, cache
+    del model, optimizer, loaders, records, saved
     return evaluate_checkpoint(directory / "best.pt", data_root, device, output_dir=directory)
 
 
@@ -200,10 +226,20 @@ def train(config, dataset, folds, data_root, output_root, device):
     if (not all(math.isfinite(settings[key]) for key in ("lr", "weight_decay", "clip_norm"))
             or settings["lr"] <= 0 or settings["weight_decay"] < 0 or settings["clip_norm"] <= 0):
         raise ValueError("lr 和 clip_norm 必须为有限正数，weight_decay 必须为有限非负数。")
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
     output_root.mkdir(parents=True, exist_ok=True)
     prefix = f"{dataset}-{datetime.now():%Y%m%d-%H%M%S}-"
     directory = Path(mkdtemp(prefix=prefix, dir=output_root))
     print(f"训练目录 {directory}", flush=True)
+    resolved_config = deepcopy(config)
+    resolved_config.update(dataset=dataset, device=str(device), data_root=str(data_root.resolve()),
+                           output_root=str(output_root.resolve()))
+    resolved_config["datasets"][dataset]["folds"] = list(folds)
+    (directory / "config.yml").write_text(
+        yaml.safe_dump(resolved_config, allow_unicode=True, sort_keys=False), encoding="utf-8",
+    )
     write_json(directory / "run.json", {
         "config": config, "dataset": dataset, "folds": folds, "device": str(device),
         "data_root": str(data_root), "torch_version": str(torch.__version__), "code": code_revision(),

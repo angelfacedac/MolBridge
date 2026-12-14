@@ -1,4 +1,4 @@
-"""读取药对 CSV，从已准备的单分子缓存取图并紧凑组批。"""
+"""按 CSV 行序读取药对，用药物 ID 或分子图组批。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, TensorDataset
 
 from .molecule import MoleculeEdges, MoleculeGraph
 from .pair import DrugPairBatch
@@ -46,10 +46,26 @@ def read_pairs(path: str | Path, num_classes: int | None = None) -> list[DrugPai
                 raise ValueError(f"{location} 标签 {label} 超出有效类别范围")
             first = (row["smile_1"] or "").strip()
             second = (row["smile_2"] or "").strip()
+            if not first or not second:
+                raise ValueError(f"{location} 药物标识不能为空")
             records.append(DrugPair(first, second, label))
     if not records:
         raise ValueError(f"{path} 没有药对记录")
     return records
+
+
+def build_drug_ids(train: Sequence[DrugPair]) -> dict[str, int]:
+    """两列共享一张表。编号从 1 开始，0 留给训练中未见的药。"""
+    drugs = {drug for left, right, _ in train for drug in (left, right)}
+    return {drug: index for index, drug in enumerate(sorted(drugs), start=1)}
+
+
+def make_id_loader(records, drug_ids, settings, *, shuffle=False):
+    """SMILES 仅用于查表，每对药物对应两个整数。"""
+    pairs = torch.tensor([[drug_ids.get(a, 0), drug_ids.get(b, 0)] for a, b, _ in records])
+    labels = torch.tensor([label for _, _, label in records])
+    return DataLoader(TensorDataset(pairs, labels), batch_size=settings["batch_size"],
+                      shuffle=shuffle, num_workers=settings["num_workers"])
 
 
 class DrugPairDataset(Dataset):
