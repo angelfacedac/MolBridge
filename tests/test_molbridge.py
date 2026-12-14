@@ -13,6 +13,7 @@ from method.model import MolBridge, assemble_drugs
 from method.train import batch_loss
 
 
+SCALE_MODES = ("all", "same", "grouped")
 READOUTS = ("sum", "product", "residual", "residual_norm_z")
 
 
@@ -58,14 +59,15 @@ class MolBridgeTests(unittest.TestCase):
                 atoms = block(atoms, self.drug_a.bonds.unsqueeze(0))
                 torch.testing.assert_close(scales[0, step], atoms[0])
 
-    def test_attention_pool_matches_hand_calculation_for_both_scale_modes(self):
+    def test_attention_pool_matches_hand_calculation_for_all_scale_modes(self):
         query = torch.tensor([[[[1., 0.], [99., 99.]], [[1., 0.], [99., 99.]]]])
         source = torch.tensor([[[[1., 0.], [99., 99.]], [[0., 2.], [99., 99.]]]])
         padding = torch.tensor([[False, True]])
         weight = torch.sigmoid(torch.tensor(1 / math.sqrt(2)))
+        # 每个尺度只有一个真实原子，分组后每个查询都应读到 [0.5, 1.]。
         expected = {"all": torch.stack((2 * weight, 4 * (1 - weight))).unsqueeze(0),
-                    "same": torch.tensor([[1., 2.]])}
-        for mode in ("all", "same"):
+                    "same": torch.tensor([[1., 2.]]), "grouped": torch.tensor([[1., 2.]])}
+        for mode in SCALE_MODES:
             with self.subTest(mode=mode), torch.no_grad():
                 model = MolBridge(2, hidden_dim=2, num_layers=1, num_heads=1, cross_attention_scales=mode)
                 attention = model.cross_attention
@@ -163,12 +165,42 @@ class MolBridgeTests(unittest.TestCase):
         expected[:, :, :2] = upstream[:, None, None, :]
         torch.testing.assert_close(query.grad, expected)
 
+    def test_grouped_readout_matches_16_scale_pairs_and_gradients(self):
+        """逐组计算 4×4 次注意力，检查均值、归一化、残差顺序及梯度。"""
+        model = self.make_model("grouped", "residual_norm_z").double()
+        query = torch.randn(1, 4, 3, 8, dtype=torch.double, requires_grad=True)
+        source = torch.randn(1, 4, 5, 8, dtype=torch.double, requires_grad=True)
+        actual = model.cross_readout(
+            query, source, torch.tensor([[False, False, True]]),
+            torch.tensor([[False, False, False, True, True]]),
+        )
+
+        # 参照计算直接去掉补位，分别处理本侧每个尺度的查询。
+        outputs = []
+        for s in range(4):
+            h = query[:, s, :2]
+            messages = []
+            for t in range(4):
+                atoms = source[:, t, :3]
+                z, _ = model.cross_attention(h, atoms, atoms, need_weights=True)
+                messages.append(z)
+            outputs.append(h + model.attention_norm(torch.stack(messages).mean(dim=0)))
+        expected = torch.stack(outputs, dim=1).sum(dim=(1, 2))
+        torch.testing.assert_close(actual, expected)
+
+        upstream = torch.randn_like(actual)
+        inputs = (query, source, *model.cross_attention.parameters(), *model.attention_norm.parameters())
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, inputs, upstream),
+            torch.autograd.grad(expected, inputs, upstream),
+        )
+
     def test_mixed_batch_padding_does_not_change_prediction(self):
         alone = DrugPairBatch.from_pairs([(self.drug_a, self.drug_b)])
         mixed = DrugPairBatch.from_pairs([
             (self.drug_a, self.drug_b), (molecule_graph("CCCCCO"), molecule_graph("CCCC")),
         ])
-        for mode, readout in product(("all", "same"), READOUTS):
+        for mode, readout in product(SCALE_MODES, READOUTS):
             with self.subTest(mode=mode, readout=readout), torch.inference_mode():
                 model = self.make_model(mode, readout).eval()
                 torch.testing.assert_close(model(alone), model(mixed)[:1], atol=1e-6, rtol=1e-5)
@@ -194,7 +226,7 @@ class MolBridgeTests(unittest.TestCase):
     def test_single_pair_gradients_and_identical_initialization(self):
         batch, labels = collate_pairs([(self.drug_a, self.drug_b, 2)])
         baseline = self.make_model().state_dict()
-        for mode, readout in product(("all", "same"), READOUTS):
+        for mode, readout in product(SCALE_MODES, READOUTS):
             with self.subTest(mode=mode, readout=readout):
                 model = self.make_model(mode, readout)
                 expected = baseline.copy()

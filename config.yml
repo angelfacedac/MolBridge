@@ -16,8 +16,8 @@ model:
   num_layers: 3
   dropout: 0.1
   num_heads: 4
-  cross_attention_scales: all  # all 匹配任意尺度，same 只匹配同一传播轮次。
-  cross_attention_readout: residual_norm_z  # OPT-003/1 使用 h + LayerNorm(z)，改回 residual 对照 OPT-001/3。
+  cross_attention_scales: grouped  # OPT-003/2 分尺度做 Softmax 后取均值，改为 all 对照 OPT-003/1。
+  cross_attention_readout: residual_norm_z  # 对融合后的 z 做 LayerNorm，再加回本侧表示 h。
 
 training:
   seed: 42

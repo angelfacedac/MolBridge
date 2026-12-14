@@ -91,7 +91,7 @@ class TrainingPipelineTest(unittest.TestCase):
             checkpoint = torch.load(output / "best.pt", map_location="cpu", weights_only=True)
             self.assertEqual((checkpoint["source"], checkpoint["labels"]), ("Deng", [0, 8, 12, 38]))
             self.assertEqual(checkpoint["model_args"]["num_classes"], 4)
-            self.assertEqual(checkpoint["model_args"]["cross_attention_scales"], "all")
+            self.assertEqual(checkpoint["model_args"]["cross_attention_scales"], "grouped")
             self.assertEqual(checkpoint["model_args"]["cross_attention_readout"], "residual_norm_z")
             self.assertIn("attention_norm.weight", checkpoint["weights"])
             self.assertIn("attention_norm.bias", checkpoint["weights"])
@@ -226,7 +226,7 @@ class TrainingStrategyTest(unittest.TestCase):
         })
         self.assertEqual(config["model"], {
             "hidden_dim": 256, "classifier_dim": 256, "ffn_dim": 2048,
-            "num_layers": 3, "num_heads": 4, "dropout": 0.1, "cross_attention_scales": "all",
+            "num_layers": 3, "num_heads": 4, "dropout": 0.1, "cross_attention_scales": "grouped",
             "cross_attention_readout": "residual_norm_z",
         })
 

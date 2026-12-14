@@ -104,8 +104,8 @@ class MolBridge(nn.Module):
             raise ValueError("类别数和图细化层数必须大于零")
         if hidden_dim < 1 or num_heads < 1 or hidden_dim % num_heads != 0:
             raise ValueError("隐藏维度和头数须为正整数，且隐藏维度须能被头数整除")
-        if cross_attention_scales not in ("all", "same"):
-            raise ValueError("cross_attention_scales 必须为 all 或 same")
+        if cross_attention_scales not in ("all", "same", "grouped"):
+            raise ValueError("cross_attention_scales 必须为 all、same 或 grouped")
         if cross_attention_readout not in ("sum", "product", "residual", "residual_norm_z"):
             raise ValueError("cross_attention_readout 必须为 sum、product、residual 或 residual_norm_z")
         self.cross_attention_scales = cross_attention_scales
@@ -141,23 +141,36 @@ class MolBridge(nn.Module):
             states.append(atoms)
         return torch.stack(states, dim=1)
 
+    def _attend(self, query: Tensor, source: Tensor, source_padding: Tensor) -> Tensor:
+        """每个查询只在给定的对侧序列内做 Softmax，忽略补位原子。"""
+        output, _ = self.cross_attention(
+            query=query, key=source, value=source, key_padding_mask=source_padding, need_weights=False,
+        )
+        return output
+
     def cross_readout(
         self, query: Tensor, source: Tensor, query_padding: Tensor, source_padding: Tensor,
     ) -> Tensor:
         """从对侧读取信息，按真实原子和尺度求和。"""
         batch_size, scales, _, hidden_dim = query.shape
-        # all 把各尺度放入同一个序列。same 把各尺度当成独立子批次。
-        flatten_from = 1 if self.cross_attention_scales == "all" else 0
-        query = query.flatten(flatten_from, flatten_from + 1)
-        source = source.flatten(flatten_from, flatten_from + 1)
-        query_padding = query_padding[:, None, :].expand(-1, scales, -1)
-        source_padding = source_padding[:, None, :].expand(-1, scales, -1)
-        query_padding = query_padding.flatten(flatten_from, flatten_from + 1)
-        source_padding = source_padding.flatten(flatten_from, flatten_from + 1)
+        if self.cross_attention_scales == "grouped":
+            # 查询之间互不影响，一次可算本侧的全部尺度。对侧逐尺度归一化，再等权融合。
+            queries = query.flatten(1, 2)
+            attended = sum(
+                self._attend(queries, atoms, source_padding) for atoms in source.unbind(dim=1)
+            ) / source.size(1)
+        elif self.cross_attention_scales == "same":
+            # 每个尺度作为独立样本，只与对侧同尺度配对。
+            attended = self._attend(
+                query.flatten(0, 1), source.flatten(0, 1), source_padding.repeat_interleave(scales, dim=0),
+            )
+        else:
+            # all 让对侧所有尺度的原子共同参与一次 Softmax。
+            attended = self._attend(
+                query.flatten(1, 2), source.flatten(1, 2), source_padding.repeat(1, scales),
+            )
 
-        attended, _ = self.cross_attention(
-            query=query, key=source, value=source, key_padding_mask=source_padding, need_weights=False,
-        )
+        attended = attended.reshape_as(query)
         # query 是本侧原子在当前尺度的原始表示，attended 是它从对侧读到的向量。
         if self.cross_attention_readout == "product":
             attended = query * attended
@@ -166,7 +179,7 @@ class MolBridge(nn.Module):
         elif self.cross_attention_readout == "residual_norm_z":
             # 仅归一化输出投影后的 z，四个尺度和两个方向共享参数。
             attended = query + self.attention_norm(attended)
-        attended = attended.masked_fill(query_padding[..., None], 0)
+        attended = attended.masked_fill(query_padding[:, None, :, None], 0)
         return attended.reshape(batch_size, -1, hidden_dim).sum(dim=1)
 
     def forward(self, batch: DrugPairBatch) -> Tensor:
