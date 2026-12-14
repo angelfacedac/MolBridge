@@ -17,7 +17,7 @@ model:
   dropout: 0.1
   num_heads: 4
   cross_attention_scales: all  # all 匹配任意尺度，same 只匹配同一传播轮次。
-  cross_attention_readout: residual  # OPT-001/1 直接求和 sum，/2 逐元素乘法 product，/3 残差相加 residual。
+  cross_attention_readout: residual_norm_z  # OPT-003/1 使用 h + LayerNorm(z)，改回 residual 对照 OPT-001/3。
 
 training:
   seed: 42

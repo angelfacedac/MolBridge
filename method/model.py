@@ -106,8 +106,8 @@ class MolBridge(nn.Module):
             raise ValueError("隐藏维度和头数须为正整数，且隐藏维度须能被头数整除")
         if cross_attention_scales not in ("all", "same"):
             raise ValueError("cross_attention_scales 必须为 all 或 same")
-        if cross_attention_readout not in ("sum", "product", "residual"):
-            raise ValueError("cross_attention_readout 必须为 sum、product 或 residual")
+        if cross_attention_readout not in ("sum", "product", "residual", "residual_norm_z"):
+            raise ValueError("cross_attention_readout 必须为 sum、product、residual 或 residual_norm_z")
         self.cross_attention_scales = cross_attention_scales
         self.cross_attention_readout = cross_attention_readout
 
@@ -122,6 +122,8 @@ class MolBridge(nn.Module):
         )
         # 两个交互方向共用投影与输出映射。
         self.cross_attention = nn.MultiheadAttention(hidden_dim, num_heads, batch_first=True)
+        if cross_attention_readout == "residual_norm_z":
+            self.attention_norm = nn.LayerNorm(hidden_dim)
         self.classifier = nn.Sequential(
             nn.Linear(2 * hidden_dim, classifier_dim),
             nn.ReLU(),
@@ -161,6 +163,9 @@ class MolBridge(nn.Module):
             attended = query * attended
         elif self.cross_attention_readout == "residual":
             attended = query + attended
+        elif self.cross_attention_readout == "residual_norm_z":
+            # 仅归一化输出投影后的 z，四个尺度和两个方向共享参数。
+            attended = query + self.attention_norm(attended)
         attended = attended.masked_fill(query_padding[..., None], 0)
         return attended.reshape(batch_size, -1, hidden_dim).sum(dim=1)
 

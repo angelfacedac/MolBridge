@@ -13,6 +13,9 @@ from method.model import MolBridge, assemble_drugs
 from method.train import batch_loss
 
 
+READOUTS = ("sum", "product", "residual", "residual_norm_z")
+
+
 class MolBridgeTests(unittest.TestCase):
     def setUp(self):
         self.args = dict(num_classes=3, hidden_dim=8, ffn_dim=16, num_heads=2,
@@ -129,12 +132,43 @@ class MolBridgeTests(unittest.TestCase):
         torch.testing.assert_close(query_grad, expected)
         torch.testing.assert_close(source_grad, torch.zeros_like(source))
 
+    def test_residual_norm_z_keeps_query_and_normalizes_each_attention_output(self):
+        model = self.make_model(readout="residual_norm_z").double()
+        query = torch.randn(1, 4, 3, 8, dtype=torch.double, requires_grad=True)
+        source = torch.randn(1, 4, 2, 8, dtype=torch.double)
+        padding = torch.tensor([[False, False, True]])
+        source_padding = torch.tensor([[False, True]])
+        norm = model.attention_norm
+        with torch.no_grad():
+            norm.weight.copy_(torch.linspace(0.5, 1.5, 8))
+            norm.bias.fill_(0.25)
+
+        # 固定输出投影后的 z，隔离经过残差直连回传给 h 的梯度。
+        z = torch.randn(1, 12, 8, dtype=torch.double) * 100
+        with patch.object(model.cross_attention, "forward", return_value=(z, None)) as attention:
+            actual = model.cross_readout(query, source, padding, source_padding)
+        args = attention.call_args.kwargs
+        torch.testing.assert_close(args["query"], query.flatten(1, 2))
+        for name in ("key", "value"):
+            torch.testing.assert_close(args[name], source.flatten(1, 2))
+        torch.testing.assert_close(args["key_padding_mask"], source_padding.repeat(1, 4))
+
+        # 用未补位的四个尺度独立计算 h + LN(z)，先相加再池化。
+        real_z = z.reshape_as(query)[:, :, :2]
+        normalized = F.layer_norm(real_z, (8,), norm.weight, norm.bias)
+        torch.testing.assert_close(actual, (query[:, :, :2] + normalized).sum((1, 2)))
+        upstream = torch.randn_like(actual)
+        actual.backward(upstream)
+        expected = torch.zeros_like(query)
+        expected[:, :, :2] = upstream[:, None, None, :]
+        torch.testing.assert_close(query.grad, expected)
+
     def test_mixed_batch_padding_does_not_change_prediction(self):
         alone = DrugPairBatch.from_pairs([(self.drug_a, self.drug_b)])
         mixed = DrugPairBatch.from_pairs([
             (self.drug_a, self.drug_b), (molecule_graph("CCCCCO"), molecule_graph("CCCC")),
         ])
-        for mode, readout in product(("all", "same"), ("sum", "product", "residual")):
+        for mode, readout in product(("all", "same"), READOUTS):
             with self.subTest(mode=mode, readout=readout), torch.inference_mode():
                 model = self.make_model(mode, readout).eval()
                 torch.testing.assert_close(model(alone), model(mixed)[:1], atol=1e-6, rtol=1e-5)
@@ -160,16 +194,23 @@ class MolBridgeTests(unittest.TestCase):
     def test_single_pair_gradients_and_identical_initialization(self):
         batch, labels = collate_pairs([(self.drug_a, self.drug_b, 2)])
         baseline = self.make_model().state_dict()
-        for mode, readout in product(("all", "same"), ("sum", "product", "residual")):
+        for mode, readout in product(("all", "same"), READOUTS):
             with self.subTest(mode=mode, readout=readout):
                 model = self.make_model(mode, readout)
-                torch.testing.assert_close(model.state_dict(), baseline, rtol=0, atol=0)
+                expected = baseline.copy()
+                if readout == "residual_norm_z":
+                    expected["attention_norm.weight"] = torch.ones(8)
+                    expected["attention_norm.bias"] = torch.zeros(8)
+                torch.testing.assert_close(model.state_dict(), expected, rtol=0, atol=0)
                 scores = model(batch)
                 self.assertEqual(scores.shape, (1, 3))
                 batch_loss(scores, labels).backward()
                 qkv = model.cross_attention.in_proj_weight.grad.chunk(3, dim=0)
-                for grad in (*qkv, model.atom_encoder[0].weight.grad,
-                             *(block.ffn[0].weight.grad for block in model.blocks), model.classifier[0].weight.grad):
+                grads = [*qkv, model.atom_encoder[0].weight.grad, model.classifier[0].weight.grad]
+                grads.extend(block.ffn[0].weight.grad for block in model.blocks)
+                if readout == "residual_norm_z":
+                    grads.extend((model.attention_norm.weight.grad, model.attention_norm.bias.grad))
+                for grad in grads:
                     self.assertTrue(torch.isfinite(grad).all())
                     self.assertGreater(grad.abs().sum().item(), 0)
 

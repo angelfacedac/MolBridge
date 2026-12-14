@@ -92,7 +92,9 @@ class TrainingPipelineTest(unittest.TestCase):
             self.assertEqual((checkpoint["source"], checkpoint["labels"]), ("Deng", [0, 8, 12, 38]))
             self.assertEqual(checkpoint["model_args"]["num_classes"], 4)
             self.assertEqual(checkpoint["model_args"]["cross_attention_scales"], "all")
-            self.assertEqual(checkpoint["model_args"]["cross_attention_readout"], "residual")
+            self.assertEqual(checkpoint["model_args"]["cross_attention_readout"], "residual_norm_z")
+            self.assertIn("attention_norm.weight", checkpoint["weights"])
+            self.assertIn("attention_norm.bias", checkpoint["weights"])
             report = json.loads((output / "metrics.json").read_text(encoding="utf-8"))
             self.assertEqual(report["labels"], [0, 8, 12, 38])
             self.assertIsNotNone(report["scores"]["test"]["macro_aupr"])
@@ -225,7 +227,7 @@ class TrainingStrategyTest(unittest.TestCase):
         self.assertEqual(config["model"], {
             "hidden_dim": 256, "classifier_dim": 256, "ffn_dim": 2048,
             "num_layers": 3, "num_heads": 4, "dropout": 0.1, "cross_attention_scales": "all",
-            "cross_attention_readout": "residual",
+            "cross_attention_readout": "residual_norm_z",
         })
 
     def test_c24_learning_rate_and_short_runs(self):
