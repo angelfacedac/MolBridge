@@ -12,6 +12,16 @@ python main.py --config frequency.yml
 
 每次运行在 `runs/` 下新建目录，保存实际配置、五折均值和样本标准差（`summary.json`）、逐折指标和各规则使用次数（`fold-*/metrics.json`）、预测概率及输入文件哈希。无需验证集、训练或权重。未指定配置时仍运行原药物 ID 基线。
 
+## INV-003/OPT-003/2 · 学习单药事件得分并相加
+
+```bash
+python main.py --config additive.yml
+```
+
+[AdditiveDrugScores](method/model.py) 为每种训练药物学习 65 个事件得分。两侧共享一张从零初始化的表，未见药物的得分始终为零。两行得分直接相加后送入交叉熵，评估时对 65 类做 Softmax。
+
+默认用本地 CPU 跑 Deng 五次划分，可加 `--fold 0` 指定单折。峰值学习率为 0.02，每折训练 200 轮，使用验证 Macro-F1 首次最高的权重评估测试集。输出位于 `runs/INV-003-OPT-003-2/`。
+
 ## INV-003/OPT-001/1 · 仅用药物 ID 预测
 
 1. [数据加载](method/data/dataset.py)只用本折训练集两列 SMILES 去重、排序，从 1 开始编号。SMILES 只作为药物标识，不解析结构或读写分子图缓存。验证和测试时未见的药物映射为 0，保留全部样本。

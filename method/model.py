@@ -20,6 +20,24 @@ def make_classifier(hidden_dim: int, classifier_dim: int, dropout: float, num_cl
     )
 
 
+class AdditiveDrugScores(nn.Module):
+    """INV-003/OPT-003/2。每种药学习一行事件得分，药对的得分逐类相加。"""
+
+    def __init__(self, num_drugs: int, num_classes: int):
+        super().__init__()
+        if min(num_drugs, num_classes) < 1:
+            raise ValueError("药物数和类别数必须为正数")
+        # 两侧共享同一张全零初始化的表。编号 0 对应未见药物，始终贡献 0。
+        self.scores = nn.Embedding(num_drugs + 1, num_classes, padding_idx=0)
+        nn.init.zeros_(self.scores.weight)
+
+    def forward(self, pairs: Tensor) -> Tensor:
+        if pairs.ndim != 2 or pairs.size(1) != 2:
+            raise ValueError("每个药对需要两个药物 ID")
+        # 交叉熵直接接收原始得分，评估时再对事件维做 Softmax。
+        return self.scores(pairs).sum(dim=1)
+
+
 class DrugIDModel(nn.Module):
     """INV-003/OPT-001/1。输入为形状 [药对数, 2] 的药物 ID。"""
 

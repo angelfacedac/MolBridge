@@ -19,7 +19,7 @@ import yaml
 
 from .data import build_drug_ids, make_id_loader, make_loader, prepare_molecule_cache, read_pairs
 from .metrics import classification_metrics, ranking_metrics, write_predictions
-from .model import DrugIDModel, MolBridge
+from .model import AdditiveDrugScores, DrugIDModel, MolBridge
 
 
 def write_json(path, values):
@@ -100,12 +100,13 @@ def prepare_model_and_loaders(data_root, records, model_args, settings, *, drug_
     """每折只选一次输入方式，后续训练和评价共用同一套流程。"""
     args = model_args.copy()
     name = args.pop("name", "molbridge")  # 原图模型的配置和权重没有 name。
-    if name == "drug_id":
+    id_models = {"drug_id": DrugIDModel, "additive_id": AdditiveDrugScores}
+    if name in id_models:
         if drug_ids is None:
             if "train" not in records:
                 raise ValueError("重评 ID 模型需要权重中保存的训练集药物 ID 表")
             drug_ids = build_drug_ids(records["train"])
-        model = DrugIDModel(num_drugs=len(drug_ids), **args)
+        model = id_models[name](num_drugs=len(drug_ids), **args)
         loaders = {
             split: make_id_loader(rows, drug_ids, settings, shuffle=split == "train")
             for split, rows in records.items()

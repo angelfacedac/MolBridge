@@ -1,0 +1,21 @@
+# INV-003/OPT-003/2。仅学习每种药的 65 个事件得分。
+dataset: Deng
+data_root: data
+output_root: runs/INV-003-OPT-003-2
+device: cpu
+datasets:
+  Deng: {num_classes: 65, folds: [0, 1, 2, 3, 4], test_splits: [test]}
+
+model:
+  name: additive_id
+
+training:
+  seed: 42
+  batch_size: 512
+  num_workers: 0
+  lr: 0.02
+  weight_decay: 0.01
+  clip_norm: 1.0
+  epochs: 200
+  warmup_epochs: 5
+  patience: 0
