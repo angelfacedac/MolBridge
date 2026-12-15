@@ -1,0 +1,9 @@
+# INV-003/OPT-003/1 只用各折训练集统计单药事件频率。
+dataset: Deng
+data_root: data
+output_root: runs
+device: cpu
+datasets:
+  Deng: {num_classes: 65, folds: [0, 1, 2, 3, 4], test_splits: [test]}
+model:
+  name: event_frequency

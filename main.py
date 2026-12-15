@@ -7,6 +7,7 @@ from pathlib import Path
 import torch
 import yaml
 
+from method.frequency import run_frequency
 from method.train import evaluate_checkpoint, train
 
 
@@ -14,7 +15,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="配置文件；重评时可用它指定迁移后的数据目录")
     parser.add_argument("--dataset", help="训练数据集，如 Deng、Ryu 或 inductive")
-    parser.add_argument("--fold", nargs="+", type=int, help="只训练指定折，如 --fold 0 1")
+    parser.add_argument("--fold", nargs="+", type=int, help="只运行指定折，如 --fold 0 1")
     parser.add_argument("--device", help="auto、cpu 或 cuda:0")
     parser.add_argument("--evaluate", type=Path, metavar="BEST_PT", help="从权重重算测试指标")
     args = parser.parse_args()
@@ -24,6 +25,11 @@ def main():
 
     data_root = (config_path.parent / config["data_root"]).resolve()
     device_name = args.device or config["device"]
+    frequency = config.get("model", {}).get("name") == "event_frequency"
+    if frequency:
+        if args.evaluate or device_name not in ("auto", "cpu"):
+            parser.error("事件频率法只使用 CPU，直接从训练集统计，无需加载权重。")
+        device_name = "cpu"
     if device_name == "auto":
         device_name = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device_name)
@@ -46,6 +52,11 @@ def main():
     if len(set(folds)) != len(folds) or any(f not in config["datasets"][dataset]["folds"] for f in folds):
         parser.error("折号重复或超出当前数据集的范围。")
     output_root = (config_path.parent / config["output_root"]).resolve()
+    if frequency:
+        if config["datasets"][dataset]["test_splits"] != ["test"]:
+            parser.error("事件频率法要求单一 test 划分。")
+        run_frequency(config, dataset, folds, data_root, output_root)
+        return
     train(config, dataset, folds, data_root, output_root, device)
 
 
