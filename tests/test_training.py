@@ -122,10 +122,11 @@ class TrainingPipelineTest(unittest.TestCase):
 
 
 class TrainingStrategyTest(unittest.TestCase):
-    def test_default_config_matches_c24(self):
+    def test_default_config_shuffles_bond_graphs_with_c24_training(self):
         config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yml").read_text())
         self.assertEqual(config["dataset"], "Deng")
         self.assertEqual(config["datasets"]["Deng"]["folds"], [0, 1, 2, 3, 4])
+        self.assertEqual(config["datasets"]["Deng"]["graph_shuffle_seed"], 1)
         self.assertEqual(config["training"], {
             "seed": 42, "batch_size": 512, "num_workers": 0, "lr": 0.005,
             "weight_decay": 0.01, "clip_norm": 1.0, "epochs": 200,
@@ -133,7 +134,7 @@ class TrainingStrategyTest(unittest.TestCase):
         })
         self.assertEqual(config["model"], {
             "hidden_dim": 256, "classifier_dim": 256, "ffn_dim": 2048,
-            "num_layers": 3, "num_heads": 4, "dropout": 0.1, "use_learned_graph": True,
+            "num_layers": 3, "num_heads": 4, "dropout": 0.1, "use_learned_graph": False,
         })
 
     def test_c24_learning_rate_and_short_runs(self):

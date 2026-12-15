@@ -4,7 +4,11 @@ data_root: data
 output_root: runs
 device: auto
 datasets:
-  Deng: {num_classes: 65, folds: [0, 1, 2, 3, 4], test_splits: [test]}
+  Deng:
+    num_classes: 65
+    folds: [0, 1, 2, 3, 4]
+    test_splits: [test]
+    graph_shuffle_seed: 1  # OPT-002/1 用 1、2、3 分别运行。null 恢复真实分子图。
   Ryu: {num_classes: 86, folds: [0, 1, 2, 3, 4], test_splits: [test]}
   inductive: {num_classes: 86, folds: [0, 1, 2], test_splits: [s1, s2]}
 
@@ -15,7 +19,7 @@ model:
   num_layers: 3
   num_heads: 4
   dropout: 0.1
-  use_learned_graph: true  # 设为 false 运行 w/o Aᵣ，传播只用带自环的化学键图。
+  use_learned_graph: false
 
 training:
   seed: 42

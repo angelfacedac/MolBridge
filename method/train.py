@@ -6,6 +6,7 @@ import json
 import math
 import random
 import subprocess
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from statistics import mean
@@ -14,8 +15,10 @@ from tempfile import mkdtemp
 import numpy as np
 import torch
 import torch.nn.functional as F
+import yaml
 
 from .data import make_loader, prepare_molecule_cache, read_pairs
+from .data.graph_shuffle import deng_graph_mapping
 from .metrics import classification_metrics, ranking_metrics, write_predictions
 from .model import MolBridge
 
@@ -94,10 +97,16 @@ def evaluate(model, loader, device, *, collect_probabilities=False):
     return metrics, predictions, probabilities
 
 
-def prepare_splits(data_root, folder, splits, num_classes):
+def prepare_splits(data_root, folder, splits, num_classes, graph_mapping=None):
     records = {split: read_pairs(folder / f"{split}.csv", num_classes) for split in splits}
-    smiles = (smiles for rows in records.values() for first, second, _ in rows for smiles in (first, second))
-    return records, prepare_molecule_cache(data_root, smiles)
+    drugs = {s for rows in records.values() for a, b, _ in rows for s in (a, b)}
+    if graph_mapping is None:
+        return records, prepare_molecule_cache(data_root, drugs)
+
+    # 只替换本次查表得到的图。原药对、标签、预测 CSV 和磁盘缓存始终使用真实身份。
+    sources = {drug: graph_mapping[drug] for drug in drugs}
+    cache = prepare_molecule_cache(data_root, sources.values())
+    return records, {drug: cache[source] for drug, source in sources.items()}
 
 
 def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
@@ -112,7 +121,9 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
         for split, digest in hashes.items():
             if digest != expected.get(split):
                 raise ValueError(f"{folder / (split + '.csv')} 的 SHA-256 与 {hash_file} 记录不符。")
-    records, cache = prepare_splits(data_root, folder, saved["test_splits"], saved["model_args"]["num_classes"])
+    records, cache = prepare_splits(
+        data_root, folder, saved["test_splits"], saved["model_args"]["num_classes"], saved.get("graph_mapping")
+    )
     model = MolBridge(**saved["model_args"])
     model.load_state_dict(saved["weights"])
     model.to(device)
@@ -128,7 +139,7 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
     return results
 
 
-def train_fold(config, dataset, fold, data_root, directory, device):
+def train_fold(config, dataset, fold, data_root, directory, device, *, graph_mapping=None):
     spec = config["datasets"][dataset]
     settings = config["training"]
     model_args = {**config["model"], "num_classes": spec["num_classes"]}
@@ -136,7 +147,7 @@ def train_fold(config, dataset, fold, data_root, directory, device):
     np.random.seed(settings["seed"])
     torch.manual_seed(settings["seed"])
     folder = data_root / dataset / str(fold)
-    records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"])
+    records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"], graph_mapping)
     train_loader = make_loader(records["train"], cache, settings, shuffle=True)
     valid_loader = make_loader(records["val"], cache, settings)
     model = MolBridge(**model_args).to(device)
@@ -169,6 +180,8 @@ def train_fold(config, dataset, fold, data_root, directory, device):
                     "test_splits": spec["test_splits"], "batch_size": settings["batch_size"],
                     "num_workers": settings["num_workers"],
                 }
+                if graph_mapping is not None:
+                    saved["graph_mapping"] = graph_mapping
                 temporary = directory / "best.tmp"
                 torch.save(saved, temporary)
                 temporary.replace(directory / "best.pt")
@@ -200,17 +213,37 @@ def train(config, dataset, folds, data_root, output_root, device):
     if (not all(math.isfinite(settings[key]) for key in ("lr", "weight_decay", "clip_norm"))
             or settings["lr"] <= 0 or settings["weight_decay"] < 0 or settings["clip_norm"] <= 0):
         raise ValueError("lr 和 clip_norm 必须为有限正数，weight_decay 必须为有限非负数。")
+    shuffle_seed = config["datasets"][dataset].get("graph_shuffle_seed")
+    graph_mapping = None
+    if shuffle_seed is not None:
+        if dataset != "Deng" or config["model"].get("use_learned_graph", True):
+            raise ValueError("固定打乱仅用于 Deng 的纯化学键图模型，请设置 use_learned_graph: false")
+        graph_mapping = deng_graph_mapping(data_root / dataset, shuffle_seed)
+
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
     output_root.mkdir(parents=True, exist_ok=True)
     prefix = f"{dataset}-{datetime.now():%Y%m%d-%H%M%S}-"
     directory = Path(mkdtemp(prefix=prefix, dir=output_root))
     print(f"训练目录 {directory}", flush=True)
+    if graph_mapping is not None:
+        write_json(directory / "graph_mapping.json", graph_mapping)
+    resolved_config = deepcopy(config)
+    resolved_config.update(dataset=dataset, device=str(device), data_root=str(data_root.resolve()),
+                           output_root=str(output_root.resolve()))
+    resolved_config["datasets"][dataset]["folds"] = list(folds)
+    (directory / "config.yml").write_text(
+        yaml.safe_dump(resolved_config, allow_unicode=True, sort_keys=False), encoding="utf-8",
+    )
     write_json(directory / "run.json", {
         "config": config, "dataset": dataset, "folds": folds, "device": str(device),
         "data_root": str(data_root), "torch_version": str(torch.__version__), "code": code_revision(),
     })
     results = {}
     for fold in folds:
-        results[fold] = train_fold(config, dataset, fold, data_root, directory / f"fold-{fold}", device)
+        results[fold] = train_fold(config, dataset, fold, data_root, directory / f"fold-{fold}", device,
+                                   graph_mapping=graph_mapping)
     means = {split: {} for split in results[folds[0]]}
     for split, metrics in results[folds[0]].items():
         for metric in metrics:

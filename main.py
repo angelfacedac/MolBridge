@@ -15,6 +15,7 @@ def main():
     parser.add_argument("--config", type=Path, help="配置文件；重评时可用它指定迁移后的数据目录")
     parser.add_argument("--dataset", help="训练数据集，如 Deng、Ryu 或 inductive")
     parser.add_argument("--fold", nargs="+", type=int, help="只训练指定折，如 --fold 0 1")
+    parser.add_argument("--graph-shuffle-seed", type=int, help="Deng 固定分子图映射的种子，独立于训练种子")
     parser.add_argument("--device", help="auto、cpu 或 cuda:0")
     parser.add_argument("--evaluate", type=Path, metavar="BEST_PT", help="从权重重算测试指标")
     args = parser.parse_args()
@@ -28,8 +29,8 @@ def main():
         device_name = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device_name)
     if args.evaluate:
-        if args.dataset or args.fold is not None:
-            parser.error("评估的数据集和折号由权重决定，请去掉 --dataset 和 --fold。")
+        if args.dataset or args.fold is not None or args.graph_shuffle_seed is not None:
+            parser.error("重评的数据集、折号和分子图映射均由权重决定，不能另行指定。")
         # 原运行记录保留了训练时使用的绝对数据路径。显式配置优先，用于跨机迁移。
         manifest = args.evaluate.resolve().parent.parent / "run.json"
         if args.config is None and manifest.is_file():
@@ -42,6 +43,8 @@ def main():
     dataset = args.dataset or config["dataset"]
     if dataset not in config["datasets"]:
         parser.error(f"未知数据集 {dataset}，可选 {list(config['datasets'])}")
+    if args.graph_shuffle_seed is not None:
+        config["datasets"][dataset]["graph_shuffle_seed"] = args.graph_shuffle_seed
     folds = args.fold if args.fold is not None else config["datasets"][dataset]["folds"]
     if len(set(folds)) != len(folds) or any(f not in config["datasets"][dataset]["folds"] for f in folds):
         parser.error("折号重复或超出当前数据集的范围。")
