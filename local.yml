@@ -15,11 +15,11 @@ model:
   dropout: 0.1
   use_learned_graph: false
   pair_readout: concat
-  block_size: 262144  # 每块的配对数目标（含补位），超长单个药对独占一块。
+  block_size: 262144  # 按真实局部配对数分块，超长单个药对独占一块。
 
 training:
   seed: 42
-  batch_size: 512  # 暂沿用原批大小，正式实验前按显存实测确定。
+  batch_size: 512
   num_workers: 0
   weight_decay: 0.01
   clip_norm: 1.0

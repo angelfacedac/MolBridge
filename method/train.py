@@ -60,10 +60,10 @@ def train_epoch(model, loader, optimizer, device, *, clip_norm):
         pairs, labels = pairs.to(device), labels.to(device)
         optimizer.zero_grad(set_to_none=True)
         if isinstance(model, LocalPairModel):
-            loss = model.local_loss(pairs, labels)
+            loss = model.backward_local_loss(pairs, labels)
         else:
             loss = batch_loss(model(pairs), labels)
-        loss.backward()
+            loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), clip_norm, error_if_nonfinite=True)
         optimizer.step()
         total_loss += loss.item() * len(labels)
@@ -81,7 +81,7 @@ def evaluate_rules(model, loader, device, rules, log_prior, *, collect_probabili
     for pairs, target in loader:
         labels.extend(target.tolist())
         pairs, target = pairs.to(device), target.to(device)
-        outputs = {None: model(pairs)} if log_prior is None else model(pairs, log_prior)
+        outputs = {None: model(pairs)} if log_prior is None else model(pairs, log_prior, rules)
         for key in rules:
             scores = outputs[key]
             losses[key] += batch_loss(scores, target).item() * len(target)

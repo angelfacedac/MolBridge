@@ -46,14 +46,16 @@ class LocalPairTest(unittest.TestCase):
         logits = [explicit_logits(reference, a, b) for a, b, _ in self.rows]
         actual = model(self.batch, prior)
         seen = []
-        for ids, left, right, valid in model.projected_blocks(self.batch):
-            block = model.local_logits(left, right)
-            for j, i in enumerate(ids):
+        for group, left, right, index in model.projected_blocks(self.batch):
+            block = model.local_logits(left, right, index)
+            self.assertEqual(len(block), sum(index.counts))
+            for i, z in enumerate(block.split(index.counts), start=group.start):
                 seen.append(i)
                 a, b, _ = self.rows[i]
-                self.assertEqual(valid[j].sum().item(), 16 * len(a.features) * len(b.features))
-                torch.testing.assert_close(block[j, valid[j]], logits[i])
-        self.assertCountEqual(seen, range(len(self.rows)))
+                n, m = len(a.features), len(b.features)
+                self.assertEqual(len(z), 16 * n * m)
+                torch.testing.assert_close(z, logits[i])
+        self.assertEqual(seen, list(range(len(self.rows))))
         for i, scores in enumerate(logits):
             corrected = scores.softmax(-1).log() - prior
             expected = {"A": scores.mean(0), "B": corrected.mean(0), "C": corrected.amax(0),
@@ -82,8 +84,8 @@ class LocalPairTest(unittest.TestCase):
         self.args["dropout"] = 0.3
         model = LocalPairModel(**self.args, block_size=96).double()
         torch.manual_seed(123)
-        direct = sum(model.block_loss(a, b, mask, self.labels[ids])
-                     for ids, a, b, mask in model.projected_blocks(self.batch)) / len(self.rows)
+        direct = sum(model.block_loss(a, b, index, self.labels[group])
+                     for group, a, b, index in model.projected_blocks(self.batch)) / len(self.rows)
         gradients = torch.autograd.grad(direct, tuple(model.parameters()))
         torch.manual_seed(123)
         loss = model.local_loss(self.batch, self.labels)
@@ -92,13 +94,81 @@ class LocalPairTest(unittest.TestCase):
         for parameter, expected in zip(model.parameters(), gradients, strict=True):
             torch.testing.assert_close(parameter.grad, expected)
 
+    def test_streamed_backward_matches_checkpoint_with_dropout(self):
+        """对齐随机状态，连续三步比较所有梯度、裁剪后的 AdamW 更新与 Dropout。"""
+        self.args["dropout"] = 0.3
+        old = LocalPairModel(**self.args, block_size=96)
+        new = LocalPairModel(**self.args, block_size=96)
+        new.load_state_dict(old.state_dict())
+        batch, labels = collate_pairs(self.rows)
+        optimizers = [torch.optim.AdamW(m.parameters(), lr=0.001) for m in (old, new)]
+        for step in range(3):
+            for opt in optimizers:
+                opt.zero_grad(set_to_none=True)
+            torch.manual_seed(42 + step)
+            expected = old.local_loss(batch, labels)
+            expected.backward()
+            rng = torch.get_rng_state()
+            torch.manual_seed(42 + step)
+            actual = new.backward_local_loss(batch, labels)
+            self.assertFalse(actual.requires_grad)
+            self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            for name, param in new.named_parameters():
+                self.assertIsNotNone(param.grad)
+                torch.testing.assert_close(param.grad, old.get_parameter(name).grad, rtol=0, atol=0, msg=name)
+            for model, opt in zip((old, new), optimizers, strict=True):
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+            torch.testing.assert_close(new.state_dict(), old.state_dict(), rtol=0, atol=0)
+
+    def test_streamed_backward_runs_head_once_per_block(self):
+        model = LocalPairModel(**self.args, block_size=96).double()
+        blocks = sum(1 for _ in model.projected_blocks(self.batch))
+        calls = []
+        hook = model.classifier[-1].register_forward_pre_hook(lambda *_: calls.append(1))
+        self.addCleanup(hook.remove)
+        model.backward_local_loss(self.batch, self.labels)
+        self.assertGreater(blocks, 1)
+        self.assertEqual(len(calls), blocks)
+
+    def test_training_projects_and_classifies_only_real_pairs(self):
+        """两个非等长药对同块时也不能补位。检查投影、Dropout、输出层的行数。"""
+        self.args["dropout"] = 0.1
+        model = LocalPairModel(**self.args, block_size=224).double()
+        counts = []
+        for layer in (model.classifier[3], model.classifier[4]):
+            seen = []
+            counts.append(seen)
+            handle = layer.register_forward_pre_hook(lambda _, inputs, seen=seen: seen.append(len(inputs[0])))
+            self.addCleanup(handle.remove)
+        shapes = [(a.size(0), b.size(0)) for _, a, b, _ in model.projected_blocks(self.batch)]
+        self.assertEqual(shapes, [(5, 4), (3, 3)])
+        model.backward_local_loss(self.batch, self.labels)
+        self.assertEqual(counts, [[208, 64], [208, 64]])
+
+    def test_eval_only_classifies_real_pairs_and_requested_rules(self):
+        model = LocalPairModel(**self.args, block_size=96).double().eval()
+        counts = []
+        hook = model.classifier[-1].register_forward_pre_hook(
+            lambda layer, inputs: counts.append(inputs[0].numel() // layer.in_features)
+        )
+        prior = torch.tensor([0.2, 0.3, 0.5], dtype=torch.double).log()
+        full = model(self.batch, prior)
+        hook.remove()
+        self.assertEqual(sum(counts), sum(16 * len(a.features) * len(b.features) for a, b, _ in self.rows))
+        for rule in "ABCD":
+            one = model(self.batch, prior, rules=[rule])
+            self.assertEqual(list(one), [rule])
+            torch.testing.assert_close(one[rule], full[rule], rtol=0, atol=0)
+
     def test_prior_and_short_topk(self):
         prior = training_log_prior([0, 1, 0, 0], 2)
         torch.testing.assert_close(prior.exp(), torch.tensor([0.75, 0.25]))
         with self.assertRaises(ValueError):
             training_log_prior([0, 0], 2)
-        logits = torch.stack((prior, prior, torch.tensor([1000., -1000.]))).unsqueeze(0)
-        scores = pool_scores(logits, torch.tensor([[True, True, False]]), prior)
+        logits = torch.stack((prior, prior))
+        scores = pool_scores(logits, [2], prior)
         torch.testing.assert_close(scores["A"][0], prior)
         for rule in "BCD":
             torch.testing.assert_close(scores[rule], torch.zeros(1, 2))
