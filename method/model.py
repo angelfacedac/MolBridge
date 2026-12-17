@@ -152,19 +152,22 @@ class MolBridge(nn.Module):
         right = atoms.masked_fill(~is_right.unsqueeze(-1), 0).sum(dim=1)
         return torch.cat((left, right), dim=-1)
 
-    def forward(self, batch: DrugPairBatch) -> Tensor:
-        """对一批药对建图、传播并分类，返回每个药对的类别分数。"""
+    def encode_scales(self, batch: DrugPairBatch) -> tuple[list[Tensor], Tensor, Tensor]:
+        """保留初始编码与每一轮的输出，附上补位掩码和真实原子索引。"""
         atom_features, bonds, padding_mask, flat_atom = assemble_pair(batch)
         atoms = self.atom_encoder(atom_features)
         adjacency = self.joint_adjacency(atoms, bonds, padding_mask)
-
-        # FFN 复用拼图时算出的真实原子索引。
         real_indices = flat_atom if len(flat_atom) < padding_mask.numel() else None
-
-        # 读出同时使用初始特征与每一层的输出，保留不同传播深度的信息。
-        multiscale = atoms
+        states = [atoms]
         for block in self.blocks:
             atoms = block(atoms, adjacency, real_indices)
+            states.append(atoms)
+        return states, padding_mask, flat_atom
+
+    def forward(self, batch: DrugPairBatch) -> Tensor:
+        """基线先汇总原子表示，再对药对分类。"""
+        states, padding_mask, _ = self.encode_scales(batch)
+        multiscale = states[0]
+        for atoms in states[1:]:
             multiscale = multiscale + atoms
-        pair_features = self.pool_pair(multiscale, padding_mask, batch)
-        return self.classifier(pair_features)
+        return self.classifier(self.pool_pair(multiscale, padding_mask, batch))

@@ -2,7 +2,29 @@
 
 MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 CSV 的列名为 `smile_1,smile_2,label`，标签从 0 开始。内置 Deng、Ryu 及 inductive 划分，数据位于根目录的 `data/`。
 
-## 模型如何计算
+## INV-004/OPT-001/1 · 多尺度子结构配对
+
+使用 [local.yml](local.yml)。两个分子独立沿化学键传播，分别保留第 0～3 轮的所有真实原子表示。对含 n 和 m 个原子的药对，分类器按 CSV 左右顺序处理全部 16nm 个局部配对。训练时每个配对都用药对标签计算交叉熵，先在药对内平均，再对药对平均。
+
+[局部分类器](method/local_pairs.py) 将第一层拆为左右投影，广播相加后经过 ReLU、LayerNorm、Dropout 和输出层。按长度分块，反传时重算块内激活。`model.block_size` 控制每块补齐后的配对数，单个超长药对独占一块。批大小暂沿用 512，正式运行前需实测显存。
+
+**第 0 折搜索**只读取训练和验证集。每个峰值学习率训练一次，每轮同时评估四种推理方式。A 取原始 logits 的均值。B、C、D 先用局部对数概率减去本折训练集的类别对数频率，再按类别分别取均值、最大值或最高 10 项的均值。
+
+```bash
+# 顺序完成四个学习率。只跑其中一个时加 --lr，例如 --lr 0.001。
+python main.py --search --device cuda:0
+```
+
+每次训练输出一个目录，包含 `validation.json` 和 `fold-0/best-A.pt` 至 `best-D.pt`。[选模程序](method/local_experiment.py) 在 16 种组合中按验证 Macro-F1 选优，分数相同时依次优先较早的轮次、较小的学习率、A～D 顺序靠前的规则。
+
+**固定配置后评估**时传入上述四个运行目录。第 0 折直接复用入选权重，其他折用相同学习率与聚合方式各自训练、按本折验证集选权重。可用 `--fold` 指定要完成的折。新目录中的 `selection.json` 保存选择依据，`summary.json` 汇总逐折指标、均值和样本标准差。
+
+```bash
+python main.py --finish "$RUN1" "$RUN2" "$RUN3" "$RUN4" --device cuda:0
+python main.py --evaluate "$RESULT/fold-0/best.pt" --device cpu
+```
+
+## INV-001/OPT-000 基线
 
 1. RDKit 将分子转成原子特征和带自环的化学键图。75 维特征依次表示元素、度、隐式价、形式电荷、自由基电子、杂化、芳香性及氢数。每个分子保留全部原子，缓存原子特征与非零化学键坐标。数据加载器按药对紧凑拼接，返回 `pairs, labels`。
 2. `model(batch)` 将两个分子的化学键图放在同一张块对角矩阵中。默认关闭学习图，两个分子共享参数，各自沿化学键传播。单个药对也可用 `DrugPairBatch.from_pairs([(drug1, drug2)])` 打包。
@@ -52,7 +74,7 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt --device cpu
 
 在原运行目录旁重评时，默认读取 `run.json` 记录的数据目录。移动数据后可以用 `--config` 指定新位置。权重旁有 `split_hashes.json` 时，程序会先核验全部测试文件。单独复制的权重也可通过配置指定数据，实际读取的 SHA-256 会写入 `metrics.json`。
 
-## 默认训练配置（C24）
+## 基线训练配置（C24）
 
 默认用 OPT-000/4 训练 Deng 的五次预设划分，使用 FP32、seed 42、AdamW，batch size 512、学习率峰值 0.005、weight decay 0.01、梯度裁剪最大范数 1.0，总计 200 轮，早停关闭（`patience: 0`）。直接运行 `python main.py` 即可使用该配置。
 

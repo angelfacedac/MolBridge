@@ -1,0 +1,28 @@
+# INV-004/OPT-001/1。通过 --search 选配置，--finish 按入选配置完成训练与测试。
+dataset: Deng
+data_root: data
+output_root: runs/INV-004-OPT-001-1
+device: auto
+datasets:
+  Deng: {num_classes: 65, folds: [0, 1, 2, 3, 4], test_splits: [test]}
+learning_rates: [0.0005, 0.001, 0.005, 0.01]
+
+model:
+  hidden_dim: 256
+  classifier_dim: 256
+  ffn_dim: 2048
+  num_layers: 3
+  dropout: 0.1
+  use_learned_graph: false
+  pair_readout: concat
+  block_size: 262144  # 每块的配对数目标（含补位），超长单个药对独占一块。
+
+training:
+  seed: 42
+  batch_size: 512  # 暂沿用原批大小，正式实验前按显存实测确定。
+  num_workers: 0
+  weight_decay: 0.01
+  clip_norm: 1.0
+  epochs: 200
+  warmup_epochs: 5
+  patience: 0
