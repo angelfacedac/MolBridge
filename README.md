@@ -28,6 +28,26 @@ python main.py --finish "$RUN1" "$RUN2" "$RUN3" "$RUN4" --device cuda:0
 python main.py --evaluate "$RESULT/fold-0/best.pt" --device cpu
 ```
 
+## INV-004/OPT-001/2 · 固定打乱分子图
+
+沿用 [local.yml](local.yml) 的模型和训练设置。每套映射从头训练一次，固定 Deng 第 0 折、训练种子 42、峰值学习率 0.01 和方式 B。每次只运行指定的映射，按验证 Macro-F1 选择测试权重。
+
+```bash
+# 映射种子可取 1、2、3，与 INV-003/OPT-002/1 一致。
+python main.py --graph-shuffle-seed 1 --device cuda:0
+python main.py --evaluate "$RUN/fold-0/best.pt" --device cuda:0
+```
+
+[映射](method/data/graph_shuffle.py) 对所有参与 Deng 药对的药物做一一替换，排除原地不动和两药互换。两侧、各划分都按同一映射取完整分子图。预测 CSV 保留原药对和标签。运行目录在 `runs/INV-004-OPT-001-2/` 下，`graph_mapping.json` 记录原 SMILES 到替代 SMILES 的对应关系。单独重评直接读取权重内保存的映射。
+
+**对照分析。** 对 /1 和三套映射各自的入选权重分别运行下列命令，可分机器执行。使用相同的 Deng 数据，核对报告中的划分哈希和共同测试行号一致后再比较。
+
+```bash
+python -m method.local_analysis "$RUN/fold-0/best.pt" --device cuda:0
+```
+
+权重旁的 `analysis-*/summary.json` 保存完整测试集的全尺度及 16 种尺度组合结果。另按各组实际训练图统计第 3 阶独有（U）和共享（S）子结构，只在四组共同满足抽样条件的药对上比较 UU、US、SU、SS。每侧各抽一个 U 和一个 S，重复 20 次。报告包含逐次指标、均值和样本标准差，`UU-SS` 为每次得分之差，乘 100 得到百分点。
+
 ## INV-001/OPT-000 基线
 
 1. RDKit 将分子转成原子特征和带自环的化学键图。75 维特征依次表示元素、度、隐式价、形式电荷、自由基电子、杂化、芳香性及氢数。每个分子保留全部原子，缓存原子特征与非零化学键坐标。数据加载器按药对紧凑拼接，返回 `pairs, labels`。

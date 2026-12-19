@@ -112,10 +112,16 @@ def evaluate(model, loader, device, *, collect_probabilities=False):
                           collect_probabilities=collect_probabilities)[None]
 
 
-def prepare_splits(data_root, folder, splits, num_classes):
+def prepare_splits(data_root, folder, splits, num_classes, graph_mapping=None):
     records = {split: read_pairs(folder / f"{split}.csv", num_classes) for split in splits}
     smiles = (smiles for rows in records.values() for first, second, _ in rows for smiles in (first, second))
-    return records, prepare_molecule_cache(data_root, smiles)
+    if graph_mapping is None:
+        return records, prepare_molecule_cache(data_root, smiles)
+
+    # 只替换本次取出的图。原药对、标签、预测 CSV 和磁盘缓存均保留原始身份。
+    sources = {drug: graph_mapping[drug] for drug in set(smiles)}
+    cache = prepare_molecule_cache(data_root, sources.values())
+    return records, {drug: cache[source] for drug, source in sources.items()}
 
 
 def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
@@ -132,7 +138,9 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
         for split, digest in hashes.items():
             if digest != expected.get(split):
                 raise ValueError(f"{folder / (split + '.csv')} 的 SHA-256 与 {hash_file} 记录不符。")
-    records, cache = prepare_splits(data_root, folder, saved["test_splits"], saved["model_args"]["num_classes"])
+    records, cache = prepare_splits(
+        data_root, folder, saved["test_splits"], saved["model_args"]["num_classes"], saved.get("graph_mapping")
+    )
     rule = saved.get("rule")
     log_prior = saved["log_prior"].to(device) if rule else None
     model_cls = LocalPairModel if rule else MolBridge
@@ -153,7 +161,8 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
     return results
 
 
-def train_fold(config, dataset, fold, data_root, directory, device, *, rules=(None,), validation_only=False):
+def train_fold(config, dataset, fold, data_root, directory, device, *, rules=(None,), validation_only=False,
+               graph_mapping=None):
     spec = config["datasets"][dataset]
     settings = config["training"]
     model_args = {**config["model"], "num_classes": spec["num_classes"]}
@@ -161,7 +170,7 @@ def train_fold(config, dataset, fold, data_root, directory, device, *, rules=(No
     np.random.seed(settings["seed"])
     torch.manual_seed(settings["seed"])
     folder = data_root / dataset / str(fold)
-    records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"])
+    records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"], graph_mapping)
     train_loader = make_loader(records["train"], cache, settings, shuffle=True)
     valid_loader = make_loader(records["val"], cache, settings)
     if rules == (None,):
@@ -204,6 +213,8 @@ def train_fold(config, dataset, fold, data_root, directory, device, *, rules=(No
                 if rule is not None:
                     saved.update(rule=rule, log_prior=log_prior.cpu(), peak_lr=settings["lr"],
                                  validation_only=validation_only)
+                if graph_mapping is not None:
+                    saved.update(graph_mapping=graph_mapping, graph_shuffle_seed=config["graph_shuffle_seed"])
                 temporary = directory / "best.tmp"
                 torch.save(saved, temporary)
                 temporary.replace(directory / filename)

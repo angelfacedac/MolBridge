@@ -7,6 +7,11 @@ datasets:
   Deng: {num_classes: 65, folds: [0, 1, 2, 3, 4], test_splits: [test]}
 learning_rates: [0.0005, 0.001, 0.005, 0.01]
 
+# INV-004/OPT-001/2 复用同一套模型和训练设置，只在指定打乱种子时启用。
+shuffle:
+  output_root: runs/INV-004-OPT-001-2
+  lr: 0.01
+
 model:
   hidden_dim: 256
   classifier_dim: 256

@@ -1,4 +1,4 @@
-"""INV-004/OPT-001/1：用第 0 折验证集选择学习率和推理方式，固定后再测试。"""
+"""INV-004/OPT-001：真实图搜索与固定分子图打乱对照。"""
 
 import json
 import math
@@ -7,6 +7,7 @@ from pathlib import Path
 
 import torch
 
+from .data.graph_shuffle import deng_graph_mapping
 from .local_pairs import RULES
 from .train import evaluate_checkpoint, new_run, split_hashes, summarize, train_fold, write_json
 
@@ -86,3 +87,15 @@ def finish(config, runs, folds, data_root, output_root, device):
         else:
             results[fold] = train_fold(selected, "Deng", fold, data_root, folder, device, rules=(rule,))
     summarize(run, results)
+
+
+def train_shuffled(config, seed, data_root, output_root, device):
+    """OPT-001/2 每套映射从头训练一次，沿用 /1 选定的学习率和方式 B。"""
+    mapping = deng_graph_mapping(data_root / "Deng", seed)
+    trial = deepcopy(config)
+    trial.update(graph_shuffle_seed=seed, rules=["B"])
+    run = new_run(trial, "Deng", [0], data_root, output_root, device)
+    write_json(run / "graph_mapping.json", mapping)
+    scores = train_fold(trial, "Deng", 0, data_root, run / "fold-0", device,
+                        rules=("B",), graph_mapping=mapping)
+    summarize(run, {0: scores})
