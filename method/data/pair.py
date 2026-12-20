@@ -18,6 +18,7 @@ class DrugPairBatch(NamedTuple):
     pair_ptr: Tensor  # 药对在连续原子张量中的边界，长度为药对数加一。
     split: Tensor  # 每个药对的右侧分子起点，使用连续原子编号。
     max_atoms: int  # 当前批次最长药对的原子数。
+    max_side_atoms: tuple[int, int]  # 左、右分子各自的最大原子数。
 
     @classmethod
     def from_pairs(
@@ -28,7 +29,8 @@ class DrugPairBatch(NamedTuple):
             raise ValueError("药对批次不能为空")
         molecules = [graph.to_edges() if isinstance(graph, MoleculeGraph) else graph
                      for left, right in pairs for graph in (left, right)]
-        starts = list(accumulate((len(graph.features) for graph in molecules), initial=0))
+        lengths = [len(graph.features) for graph in molecules]
+        starts = list(accumulate(lengths, initial=0))
         pair_starts = starts[::2]
         features = torch.cat([graph.features for graph in molecules])
         bond_index = torch.cat([graph.bond_index for graph in molecules], dim=1)
@@ -39,10 +41,11 @@ class DrugPairBatch(NamedTuple):
         counts = bond_index.new_tensor([len(graph.bond_weight) for graph in molecules])
         bond_index = bond_index + offsets.repeat_interleave(counts, output_size=bond_index.size(1))
         max_atoms = max(end - start for start, end in zip(pair_starts, pair_starts[1:]))
+        max_side_atoms = max(lengths[::2]), max(lengths[1::2])
         return cls(features, bond_index, bond_weight, bond_index.new_tensor(pair_starts),
-                   bond_index.new_tensor(starts[1::2]), max_atoms)
+                   bond_index.new_tensor(starts[1::2]), max_atoms, max_side_atoms)
 
     def to(self, device: torch.device) -> "DrugPairBatch":
         return DrugPairBatch(self.features.to(device), self.bond_index.to(device),
                              self.bond_weight.to(device), self.pair_ptr.to(device),
-                             self.split.to(device), self.max_atoms)
+                             self.split.to(device), self.max_atoms, self.max_side_atoms)

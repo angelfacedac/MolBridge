@@ -13,10 +13,10 @@ model:
   classifier_dim: 256
   ffn_dim: 2048
   num_layers: 3
-  num_heads: 4
+  num_heads: 4  # 仅在开启原版学习图时生效。
   dropout: 0.1
-  use_learned_graph: false  # OPT-000/3 和 /4 都只用带自环的化学键图。
-  pair_readout: concat  # /3 用 sum 合并所有原子，/4 用 concat 分别求和再拼接。
+  use_learned_graph: false  # 两种药物各自沿带自环的化学键传播。
+  pair_readout: global_softmax  # INV-004/OPT-002/1 在每个药对内对全部跨分子配对归一化。
 
 training:
   seed: 42

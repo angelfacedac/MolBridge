@@ -7,6 +7,7 @@ from torch import Tensor, nn
 
 from .data.molecule import ATOM_DIM
 from .data.pair import DrugPairBatch
+from .readout import GlobalSoftmaxReadout
 
 
 def assemble_pair(pairs: DrugPairBatch) -> tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -77,10 +78,12 @@ class MolBridge(nn.Module):
         super().__init__()
         if num_classes < 1 or num_layers < 1:
             raise ValueError("类别数和图细化层数必须大于零")
-        if hidden_dim < 1 or num_heads < 1 or hidden_dim % num_heads != 0:
+        if hidden_dim < 1 or (use_learned_graph and (num_heads < 1 or hidden_dim % num_heads != 0)):
             raise ValueError("隐藏维度和头数须为正整数，且隐藏维度须能被头数整除")
-        if pair_readout not in ("sum", "concat"):
-            raise ValueError("pair_readout 必须为 sum 或 concat")
+        if pair_readout not in ("sum", "concat", "global_softmax"):
+            raise ValueError("pair_readout 必须为 sum、concat 或 global_softmax")
+        if pair_readout == "global_softmax" and use_learned_graph:
+            raise ValueError("global_softmax 要求两个分子独立沿化学键传播，请设置 use_learned_graph: false")
         self.pair_readout = pair_readout
         self.use_learned_graph = use_learned_graph
         self.atom_encoder = nn.Sequential(
@@ -104,7 +107,7 @@ class MolBridge(nn.Module):
         self.blocks = nn.ModuleList(
             GraphRefinementBlock(hidden_dim, ffn_dim, dropout) for _ in range(num_layers)
         )
-        pair_dim = 2 * hidden_dim if pair_readout == "concat" else hidden_dim
+        pair_dim = hidden_dim if pair_readout == "sum" else 2 * hidden_dim
         self.classifier = nn.Sequential(
             nn.Linear(pair_dim, classifier_dim),
             nn.ReLU(),
@@ -112,6 +115,8 @@ class MolBridge(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(classifier_dim, num_classes),
         )
+        # 最后初始化读出层，保留与 concat 基线相同的编码器和分类器初值。
+        self.global_readout = GlobalSoftmaxReadout(hidden_dim) if pair_readout == "global_softmax" else None
 
     def joint_adjacency(self, atoms: Tensor, bonds: Tensor, padding_mask: Tensor) -> Tensor:
         """构造供所有图细化层共用的邻接矩阵。"""
@@ -165,8 +170,11 @@ class MolBridge(nn.Module):
         return states, padding_mask, flat_atom
 
     def forward(self, batch: DrugPairBatch) -> Tensor:
-        """基线先汇总原子表示，再对药对分类。"""
+        """全局加权保留各阶独立表示，求和基线先合并各阶。"""
         states, padding_mask, _ = self.encode_scales(batch)
+        if self.global_readout is not None:
+            return self.classifier(self.global_readout(states, batch))
+
         multiscale = states[0]
         for atoms in states[1:]:
             multiscale = multiscale + atoms

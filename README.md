@@ -2,6 +2,16 @@
 
 MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 CSV 的列名为 `smile_1,smile_2,label`，标签从 0 开始。内置 Deng、Ryu 及 inductive 划分，数据位于根目录的 `data/`。
 
+## INV-004/OPT-002/1 · 全局 Softmax 加权聚合（默认）
+
+运行 `python main.py --dataset Deng --fold 0`。默认使用 [config.yml](config.yml) 中的 `pair_readout: global_softmax` 和 `use_learned_graph: false`。
+
+1. 两种药物共享编码器，分别沿化学键传播三轮。保留每个原子第 0～3 轮的表示，左右两侧各有 4n 和 4m 个子结构向量。
+2. [全局加权读出](method/readout.py) 用无偏置 Q、K 投影打分，投影维度 d 与隐藏维度相同。将点积除以 √d，在每个药对内对全部 16nm 个有效配对一起做一次 Softmax，排除两侧补位。
+3. 对权重矩阵逐行、逐列求和，得到左右两侧子结构的权重。各侧用自己的权重汇总本侧原始向量，再按 CSV 左右顺序拼接，送入分类器。
+
+训练时每个药对只计算一次交叉熵，推理时直接使用药对分类分数。下文的 `--search` 和 `--finish` 仅用于 OPT-001/1。
+
 ## INV-004/OPT-001/1 · 多尺度子结构配对
 
 使用 [local.yml](local.yml)。两个分子独立沿化学键传播，分别保留第 0～3 轮的所有真实原子表示。对含 n 和 m 个原子的药对，分类器按 CSV 左右顺序处理全部 16nm 个局部配对。训练时每个配对都用药对标签计算交叉熵，先在药对内平均，再对药对平均。
@@ -33,14 +43,14 @@ python main.py --evaluate "$RESULT/fold-0/best.pt" --device cpu
 1. RDKit 将分子转成原子特征和带自环的化学键图。75 维特征依次表示元素、度、隐式价、形式电荷、自由基电子、杂化、芳香性及氢数。每个分子保留全部原子，缓存原子特征与非零化学键坐标。数据加载器按药对紧凑拼接，返回 `pairs, labels`。
 2. `model(batch)` 将两个分子的化学键图放在同一张块对角矩阵中。默认关闭学习图，两个分子共享参数，各自沿化学键传播。单个药对也可用 `DrugPairBatch.from_pairs([(drug1, drug2)])` 打包。
 3. 三层 MGRM 每层先做 `Z = LayerNorm(H + A @ H)`，再做 `LayerNorm(Z + FFN(Z))`。每个原子的初始表示和三层输出相加，得到四个尺度的汇总表示。
-4. 分别对两个分子的真实原子求和，得到 `r1` 和 `r2`。默认按 CSV 的 `smile_1`、`smile_2` 顺序拼接后分类。交换输入顺序会交换向量的前后两半，预测可能改变。
+4. 分别对两个分子的真实原子求和，得到 `r1` 和 `r2`。使用 `concat` 时按 CSV 的 `smile_1`、`smile_2` 顺序拼接后分类。交换输入顺序会交换向量的前后两半，预测可能改变。
 
 在 [config.yml](config.yml) 中保持 `model.use_learned_graph: false`，用 `model.pair_readout` 切换读出方式。
 
 | 实验 | pair_readout | 分类器输入 | 默认维度 |
 |---|---|---|---:|
 | INV-001/OPT-000/3 | `sum` | `r1 + r2` | 256 |
-| INV-001/OPT-000/4（默认） | `concat` | `torch.cat((r1, r2), dim=-1)` | 512 |
+| INV-001/OPT-000/4 | `concat` | `torch.cat((r1, r2), dim=-1)` | 512 |
 
 按默认维度，拼接使分类器第一层增加 65,536 个权重。旧配置或权重缺少 `pair_readout` 时沿用 `sum`。复跑完整 C24 时使用 `use_learned_graph: true` 和 `pair_readout: sum`。
 
@@ -54,6 +64,7 @@ python main.py --evaluate "$RESULT/fold-0/best.pt" --device cpu
 | 读取药对 CSV、从缓存取图并组批 | [dataset.py](method/data/dataset.py) |
 | 加载分子缓存、构图并写回新分子 | [cache.py](method/data/cache.py) |
 | 将两种药组成联合图、传播消息并分类 | [model.py](method/model.py) |
+| 对跨分子配对全局归一化并加权汇总子结构 | [readout.py](method/readout.py) |
 | 训练、选模与重评 | [train.py](method/train.py) |
 | 计算评价指标、保存逐药对预测 | [metrics.py](method/metrics.py) |
 
@@ -80,7 +91,7 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt --device cpu
 
 ## 基线训练配置（C24）
 
-默认用 OPT-000/4 训练 Deng 的五次预设划分，使用 FP32、seed 42、AdamW，batch size 512、学习率峰值 0.005、weight decay 0.01、梯度裁剪最大范数 1.0，总计 200 轮，早停关闭（`patience: 0`）。直接运行 `python main.py` 即可使用该配置。
+默认用 INV-004/OPT-002/1 训练 Deng 的五次预设划分，使用 FP32、seed 42、AdamW，batch size 512、学习率峰值 0.005、weight decay 0.01、梯度裁剪最大范数 1.0，总计 200 轮，早停关闭（`patience: 0`）。直接运行 `python main.py` 即可使用该配置。
 
 学习率在每轮训练前设置。沿用 C24 搜索脚本的实际时序：第 1–5 轮从 0.001 线性升至 0.005，第 6 轮仍为 0.005，之后余弦下降，第 200 轮为 0。`warmup_epochs` 控制预热轮数，`clip_norm` 控制每批更新前的梯度裁剪。开启早停时，学习率仍按 `epochs` 的完整预算调度。
 
