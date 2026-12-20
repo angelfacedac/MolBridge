@@ -21,22 +21,31 @@ def make_classifier(hidden_dim: int, classifier_dim: int, dropout: float, num_cl
 
 
 class DrugIDModel(nn.Module):
-    """INV-003/OPT-001/1。输入为形状 [药对数, 2] 的药物 ID。"""
+    """两侧共享药物 ID 表，按配置将两个向量求和或按输入顺序拼接。"""
 
     def __init__(self, num_drugs: int, num_classes: int, hidden_dim: int = 256,
-                 classifier_dim: int = 256, dropout: float = 0.1):
+                 classifier_dim: int = 256, dropout: float = 0.1, pair_readout: str = "sum"):
         super().__init__()
         if min(num_drugs, num_classes, hidden_dim, classifier_dim) < 1:
             raise ValueError("药物数、类别数和隐藏维度必须为正数")
+        if pair_readout not in ("sum", "concat"):
+            raise ValueError("药物 ID 模型的 pair_readout 必须为 sum 或 concat")
+        self.pair_readout = pair_readout
         # 第 0 行初始化为全零，反向传播时不更新。
         self.drug_embedding = nn.Embedding(num_drugs + 1, hidden_dim, padding_idx=0)
-        self.classifier = make_classifier(hidden_dim, classifier_dim, dropout, num_classes)
+        pair_dim = 2 * hidden_dim if pair_readout == "concat" else hidden_dim
+        self.classifier = make_classifier(pair_dim, classifier_dim, dropout, num_classes)
 
     def forward(self, pairs: Tensor) -> Tensor:
         if pairs.ndim != 2 or pairs.size(1) != 2:
             raise ValueError("每个药对需要两个药物 ID")
         drug_vectors = self.drug_embedding(pairs)
-        return self.classifier(drug_vectors.sum(dim=1))
+        if self.pair_readout == "concat":
+            # [批大小, 2, 隐藏维度] 展平后，左药在前，右药在后。
+            features = drug_vectors.flatten(start_dim=1)
+        else:
+            features = drug_vectors.sum(dim=1)
+        return self.classifier(features)
 
 
 def assemble_pair(pairs: DrugPairBatch) -> tuple[Tensor, Tensor, Tensor, Tensor]:

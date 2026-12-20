@@ -5,10 +5,17 @@
 ## 仅用药物 ID 预测
 
 1. [数据加载](method/data/dataset.py)只用本折训练集两列 SMILES 去重、排序，从 1 开始编号。SMILES 只作为药物标识，不解析结构或读写分子图缓存。验证和测试时未见的药物映射为 0，保留全部样本。
-2. [DrugIDModel](method/model.py) 接收形状为 `[批大小, 2]` 的整数 ID。两侧共享一张可学习的 256 维嵌入表，第 0 行固定全零。两向量相加后送入与纯化学键图基线相同的分类头，交换输入顺序不改变评估结果。
+2. [DrugIDModel](method/model.py) 接收形状为 `[批大小, 2]` 的整数 ID。两侧共享一张可学习的 256 维嵌入表，第 0 行固定全零。用 `model.pair_readout` 选择如何合并两个向量。
 3. [训练和重评](method/train.py)用分类交叉熵联合更新嵌入和分类头。每折的 `best.pt` 同时保存权重和训练集的 `drug_ids` 映射，重评直接恢复原编号。
 
-需要复跑 [INV-001/OPT-000/3](https://github.com/angelfacedac/MolBridge/commit/91419b94fa4a370c2b193e3574734a6d63a6b4d1) 时，在配置副本中设置 `model.name: molbridge` 和 `model.use_learned_graph: false`，保留其余默认设置。此路径使用 RDKit 和单分子缓存，在带自环的化学键图上传播三轮，将两种药第 0～3 轮的全部原子向量求和后分类。
+| 实验 | `model.pair_readout` | 分类器输入 | 交换两种药物 |
+|---|---|---|---|
+| INV-003/OPT-001/1 | `sum`（默认） | 两向量相加，256 维 | 推理结果不变 |
+| INV-003/OPT-001/2 | `concat` | 按输入顺序拼接，512 维 | 推理结果可能改变 |
+
+运行拼接版时，将 [config.yml](config.yml) 中的 `pair_readout` 改为 `concat`。分类器隐藏层仍为 256 维。重评从权重中恢复读出方式，旧权重默认使用求和。
+
+需要复跑 [INV-001/OPT-000/3](https://github.com/angelfacedac/MolBridge/commit/91419b94fa4a370c2b193e3574734a6d63a6b4d1) 时，在配置副本中移除 ID 模型专用的 `model.pair_readout`，设置 `model.name: molbridge` 和 `model.use_learned_graph: false`，保留其余默认设置。此路径使用 RDKit 和单分子缓存，在带自环的化学键图上传播三轮，将两种药第 0～3 轮的全部原子向量求和后分类。
 
 ## 安装与运行
 

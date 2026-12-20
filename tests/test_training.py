@@ -132,7 +132,8 @@ class TrainingStrategyTest(unittest.TestCase):
             "warmup_epochs": 5, "patience": 0,
         })
         self.assertEqual(config["model"], {
-            "name": "drug_id", "hidden_dim": 256, "classifier_dim": 256, "dropout": 0.1,
+            "name": "drug_id", "pair_readout": "sum",
+            "hidden_dim": 256, "classifier_dim": 256, "dropout": 0.1,
         })
 
     def test_c24_learning_rate_and_short_runs(self):

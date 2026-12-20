@@ -1,4 +1,4 @@
-"""INV-003/OPT-001/1 的训练集编号、求和读出与独立重评。"""
+"""INV-003/OPT-001 的训练集编号、求和与拼接读出、独立重评。"""
 
 import csv
 import json
@@ -47,6 +47,33 @@ class DrugIDTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "两个药物 ID"):
             model(torch.tensor([[1, 2, 3]]))
 
+    def test_concat_preserves_input_order_and_batch_dimension(self):
+        torch.manual_seed(42)
+        model = DrugIDModel(3, num_classes=65, pair_readout="concat").eval()
+        table = model.drug_embedding.weight
+        pairs = torch.tensor([[1, 2], [2, 1], [3, 0]])
+        expected = model.classifier(torch.cat([table[pairs[:, 0]], table[pairs[:, 1]]], dim=1))
+        self.assertEqual(model.classifier[0].in_features, 512)
+        self.assertEqual(model.classifier[0].out_features, 256)
+        torch.testing.assert_close(model(pairs), expected)
+        torch.testing.assert_close(model(pairs[:1]), expected[:1])
+        self.assertFalse(torch.allclose(expected[0], expected[1]))
+
+    def test_concat_updates_both_drugs_in_one_table(self):
+        torch.manual_seed(42)
+        model = DrugIDModel(3, num_classes=3, hidden_dim=8, pair_readout="concat")
+        logits = model(torch.tensor([[1, 2], [0, 2]]))
+        torch.nn.functional.cross_entropy(logits, torch.tensor([0, 1])).backward()
+        grad = model.drug_embedding.weight.grad
+        self.assertTrue(torch.isfinite(grad).all())
+        self.assertGreater(grad[1].norm().item(), 0)
+        self.assertGreater(grad[2].norm().item(), 0)
+        self.assertEqual(grad[[0, 3]].count_nonzero().item(), 0)
+
+    def test_invalid_readout_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "pair_readout"):
+            DrugIDModel(3, num_classes=3, pair_readout="invalid")
+
     def test_known_id_updates_and_unknown_stays_zero(self):
         torch.manual_seed(42)
         model = DrugIDModel(2, num_classes=3, hidden_dim=8, classifier_dim=8)
@@ -76,10 +103,16 @@ class DrugIDTests(unittest.TestCase):
                 read_pairs(path)
 
     def test_two_folds_replay_without_graph_or_training_files(self):
-        """同一种药可在一折中已见，在另一折中未见；每折用自己的表重评。"""
+        """两种读出都应从权重恢复本折的 ID 表和分类头。"""
+        for readout in ("sum", "concat"):
+            with self.subTest(readout=readout):
+                self.check_two_fold_replay(readout)
+
+    def check_two_fold_replay(self, readout):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yml").read_text())
+            config["model"]["pair_readout"] = readout
             config["training"].update(epochs=2, warmup_epochs=1, batch_size=2)
             path = root / "config.yml"
             path.write_text(yaml.safe_dump(config), encoding="utf-8")
@@ -105,6 +138,7 @@ class DrugIDTests(unittest.TestCase):
             self.assertEqual(effective["datasets"]["Deng"]["folds"], [0, 1])
             self.assertEqual(effective["device"], "cpu")
             self.assertEqual(effective["model"]["name"], "drug_id")
+            self.assertEqual(effective["model"]["pair_readout"], readout)
             self.assertFalse((root / "data" / "molecule_cache.pt").exists())
             for fold, ids in enumerate([{"drug-A": 1, "drug-B": 2, "drug-D": 3},
                                         {"drug-B": 1, "drug-C": 2, "drug-D": 3}]):
@@ -112,6 +146,9 @@ class DrugIDTests(unittest.TestCase):
                 checkpoint = out / "best.pt"
                 saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
                 self.assertEqual(saved["drug_ids"], ids)
+                self.assertEqual(saved["model_args"]["pair_readout"], readout)
+                width = 512 if readout == "concat" else 256
+                self.assertEqual(saved["weights"]["classifier.0.weight"].shape, (256, width))
                 self.assertEqual(saved["weights"]["drug_embedding.weight"].shape, (4, 256))
                 self.assertTrue(all(key.startswith(("classifier.", "drug_embedding.")) for key in saved["weights"]))
                 with (out / "test_predictions.csv").open() as stream:

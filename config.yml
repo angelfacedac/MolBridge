@@ -9,7 +9,8 @@ datasets:
   inductive: {num_classes: 86, folds: [0, 1, 2], test_splits: [s1, s2]}
 
 model:
-  name: drug_id  # INV-003/OPT-001/1。只从本折训练集建立药物 ID 表。
+  name: drug_id  # 只从本折训练集建立药物 ID 表。
+  pair_readout: sum  # INV-003/OPT-001/1 用 sum，/2 用 concat。
   hidden_dim: 256
   classifier_dim: 256
   dropout: 0.1
