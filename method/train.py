@@ -17,9 +17,19 @@ import torch
 import torch.nn.functional as F
 import yaml
 
+from .cartesian import CartesianMolBridge
 from .data import make_loader, prepare_molecule_cache, read_pairs
 from .metrics import classification_metrics, ranking_metrics, write_predictions
 from .model import MolBridge
+
+
+def build_model(*, architecture="molbridge", **kwargs):
+    """训练和重评从同一份参数构建模型，旧配置默认使用原子图。"""
+    if architecture == "cartesian":
+        return CartesianMolBridge(**kwargs)
+    if architecture == "molbridge":
+        return MolBridge(**kwargs)
+    raise ValueError(f"未知模型架构 {architecture}")
 
 
 def write_json(path, values):
@@ -52,30 +62,34 @@ def learning_rate(epoch, *, peak_lr, epochs, warmup_epochs):
     return peak_lr * 0.5 * (1 + math.cos(angle))
 
 
-def train_epoch(model, loader, optimizer, device, *, clip_norm):
+def train_epoch(model, loader, optimizer, device, *, clip_norm, max_pair_nodes=None):
     model.train()
     total_loss = 0.0
     for pairs, labels in loader:
-        pairs, labels = pairs.to(device), labels.to(device)
+        labels = labels.to(device)
         optimizer.zero_grad(set_to_none=True)
-        scores = model(pairs)
-        loss = batch_loss(scores, labels)
-        loss.backward()
+        start = 0
+        for chunk in pairs.chunks(max_pair_nodes):
+            end = start + len(chunk.split)
+            loss = batch_loss(model(chunk.to(device)), labels[start:end])
+            # 每个药对等权。小块反传后立即释放激活，整批只裁剪和更新一次。
+            (loss * ((end - start) / len(labels))).backward()
+            total_loss += loss.item() * (end - start)
+            start = end
         torch.nn.utils.clip_grad_norm_(model.parameters(), clip_norm, error_if_nonfinite=True)
         optimizer.step()
-        total_loss += loss.item() * len(labels)
     return total_loss / len(loader.dataset)
 
 
 @torch.inference_mode()
-def evaluate(model, loader, device, *, collect_probabilities=False):
+def evaluate(model, loader, device, *, collect_probabilities=False, max_pair_nodes=None):
     model.eval()
     predictions, labels = [], []
     probability_batches = []
     total_loss = 0.0
     for pairs, target in loader:
-        pairs, target = pairs.to(device), target.to(device)
-        scores = model(pairs)
+        target = target.to(device)
+        scores = torch.cat([model(chunk.to(device)) for chunk in pairs.chunks(max_pair_nodes)])
         total_loss += batch_loss(scores, target).item() * len(target)
         predicted = (scores[:, 0] > 0).long() if scores.shape[1] == 1 else scores.argmax(dim=1)
         predictions.extend(predicted.cpu().tolist())
@@ -115,7 +129,7 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
             if digest != expected.get(split):
                 raise ValueError(f"{folder / (split + '.csv')} 的 SHA-256 与 {hash_file} 记录不符。")
     records, cache = prepare_splits(data_root, folder, saved["test_splits"], saved["model_args"]["num_classes"])
-    model = MolBridge(**saved["model_args"])
+    model = build_model(**saved["model_args"])
     model.load_state_dict(saved["weights"])
     model.to(device)
     if output_dir is None:
@@ -123,7 +137,9 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
     results = {}
     for split, rows in records.items():
         loader = make_loader(rows, cache, saved)
-        results[split], predictions, probabilities = evaluate(model, loader, device, collect_probabilities=True)
+        results[split], predictions, probabilities = evaluate(
+            model, loader, device, collect_probabilities=True, max_pair_nodes=saved.get("max_pair_nodes")
+        )
         write_predictions(output_dir / f"{split}_predictions.csv", loader.dataset.records, predictions, probabilities)
     write_json(output_dir / "metrics.json", {"epoch": saved["epoch"], "scores": results, "split_sha256": hashes})
     print(f"评估目录 {output_dir}\n{results}", flush=True)
@@ -141,7 +157,8 @@ def train_fold(config, dataset, fold, data_root, directory, device):
     records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"])
     train_loader = make_loader(records["train"], cache, settings, shuffle=True)
     valid_loader = make_loader(records["val"], cache, settings)
-    model = MolBridge(**model_args).to(device)
+    model = build_model(**model_args).to(device)
+    max_pair_nodes = settings.get("max_pair_nodes")
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings["lr"], weight_decay=settings["weight_decay"])
     best_f1, best_epoch = -1.0, 0
     directory.mkdir()
@@ -155,8 +172,9 @@ def train_fold(config, dataset, fold, data_root, directory, device):
                                warmup_epochs=settings["warmup_epochs"])
             for group in optimizer.param_groups:
                 group["lr"] = lr
-            loss = train_epoch(model, train_loader, optimizer, device, clip_norm=settings["clip_norm"])
-            metrics, _, _ = evaluate(model, valid_loader, device)
+            loss = train_epoch(model, train_loader, optimizer, device, clip_norm=settings["clip_norm"],
+                               max_pair_nodes=max_pair_nodes)
+            metrics, _, _ = evaluate(model, valid_loader, device, max_pair_nodes=max_pair_nodes)
             if not all(math.isfinite(value) for value in [loss, *metrics.values()]):
                 raise FloatingPointError("训练或验证指标出现非有限值。")
             score = metrics["macro_f1"]
@@ -170,6 +188,7 @@ def train_fold(config, dataset, fold, data_root, directory, device):
                     "val_macro_f1": score, "dataset": dataset, "fold": fold,
                     "test_splits": spec["test_splits"], "batch_size": settings["batch_size"],
                     "num_workers": settings["num_workers"],
+                    "max_pair_nodes": max_pair_nodes,
                 }
                 temporary = directory / "best.tmp"
                 torch.save(saved, temporary)
@@ -197,6 +216,9 @@ def train(config, dataset, folds, data_root, output_root, device):
     settings = config["training"]
     if settings["epochs"] < 1 or settings["batch_size"] < 1 or settings["patience"] < 0:
         raise ValueError("epochs 和 batch_size 必须为正数，patience 必须为非负数。")
+    limit = settings.get("max_pair_nodes")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("max_pair_nodes 必须为正整数或 null。")
     if not 0 <= settings["warmup_epochs"] < settings["epochs"]:
         raise ValueError("warmup_epochs 必须非负且小于 epochs。")
     if (not all(math.isfinite(settings[key]) for key in ("lr", "weight_decay", "clip_norm"))

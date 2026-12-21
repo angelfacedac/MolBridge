@@ -9,19 +9,17 @@ datasets:
   inductive: {num_classes: 86, folds: [0, 1, 2], test_splits: [s1, s2]}
 
 model:
+  architecture: cartesian  # INV-004/OPT-003/1，节点为按输入顺序拼接的原子对。
   hidden_dim: 256
   classifier_dim: 256
   ffn_dim: 2048
   num_layers: 3
-  num_heads: 4
   dropout: 0.1
-  use_learned_graph: false  # OPT-000/3 和 /4 都只用带自环的化学键图。
-  pair_readout: concat  # /3 用 sum 合并所有原子，/4 用 concat 分别求和再拼接。
 
 training:
   seed: 42
-  # 保留完整分子后，一个 batch 的显存取决于其中最长药对。
   batch_size: 512
+  max_pair_nodes: 65536  # 按真实配对节点数分块，整批只更新一次。null 表示不分块。
   num_workers: 0
   lr: 0.005
   weight_decay: 0.01

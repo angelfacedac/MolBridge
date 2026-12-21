@@ -36,7 +36,10 @@ class TrainingPipelineTest(unittest.TestCase):
     def test_concat_checkpoint_and_independent_evaluation(self):
         self._check_checkpoint_evaluation(use_learned_graph=False, pair_readout="concat")
 
-    def _check_checkpoint_evaluation(self, *, use_learned_graph, pair_readout="sum"):
+    def test_cartesian_checkpoint_and_independent_evaluation(self):
+        self._check_checkpoint_evaluation(use_learned_graph=False, cartesian=True)
+
+    def _check_checkpoint_evaluation(self, *, use_learned_graph, pair_readout="sum", cartesian=False):
         pairs = [("CO", "N", 0), ("C", "CC", 1), ("CN", "O", 0)]
         splits = {
             "train": pairs,
@@ -55,13 +58,18 @@ class TrainingPipelineTest(unittest.TestCase):
             "training": {"seed": 42, "batch_size": 2, "num_workers": 0, "lr": 0.001,
                          "weight_decay": 0, "clip_norm": 1.0, "epochs": 3, "warmup_epochs": 1, "patience": 0},
         }
+        if cartesian:
+            config["model"] = dict(architecture="cartesian", hidden_dim=8, classifier_dim=8,
+                                   ffn_dim=16, num_layers=3, dropout=0)
+            config["training"]["max_pair_nodes"] = 2
         epoch_classes = iter([0, 0, 1])
         observed_learning_rates = []
 
-        def train_with_distinct_predictions(model, loader, optimizer, device, *, clip_norm):
+        def train_with_distinct_predictions(model, loader, optimizer, device, *, clip_norm, max_pair_nodes=None):
             observed_learning_rates.append(optimizer.param_groups[0]["lr"])
             self.assertEqual(clip_norm, config["training"]["clip_norm"])
-            loss = train_epoch(model, loader, optimizer, device, clip_norm=clip_norm)
+            self.assertEqual(max_pair_nodes, config["training"].get("max_pair_nodes"))
+            loss = train_epoch(model, loader, optimizer, device, clip_norm=clip_norm, max_pair_nodes=max_pair_nodes)
             # 仅固定这三轮的输出类别，真实的验证指标、选模、保存和重载全部照常执行。
             head = model.classifier[-1]
             with torch.no_grad():
@@ -94,8 +102,8 @@ class TrainingPipelineTest(unittest.TestCase):
             saved = torch.load(output / "best.pt", map_location="cpu", weights_only=True)
             effective = yaml.safe_load((output.parent / "config.yml").read_text(encoding="utf-8"))
             self.assertEqual(effective["model"], config["model"])
-            self.assertEqual(saved["model_args"]["pair_readout"], pair_readout)
-            self.assertIs(saved["model_args"]["use_learned_graph"], use_learned_graph)
+            self.assertEqual(saved["model_args"], {**config["model"], "num_classes": 2})
+            self.assertEqual(saved["max_pair_nodes"], config["training"].get("max_pair_nodes"))
             self.assertEqual("edge_qk.weight" in saved["weights"], use_learned_graph)
             history = read_rows(output / "history.csv")
             self.assertEqual([float(row["val_macro_f1"]) for row in history], [1.0, 1.0, 0.0])
@@ -129,19 +137,18 @@ class TrainingPipelineTest(unittest.TestCase):
 
 
 class TrainingStrategyTest(unittest.TestCase):
-    def test_default_config_uses_concat_with_c24_training(self):
+    def test_default_config_uses_cartesian_with_c24_training(self):
         config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yml").read_text())
         self.assertEqual(config["dataset"], "Deng")
         self.assertEqual(config["datasets"]["Deng"]["folds"], [0, 1, 2, 3, 4])
         self.assertEqual(config["training"], {
-            "seed": 42, "batch_size": 512, "num_workers": 0, "lr": 0.005,
+            "seed": 42, "batch_size": 512, "max_pair_nodes": 65536, "num_workers": 0, "lr": 0.005,
             "weight_decay": 0.01, "clip_norm": 1.0, "epochs": 200,
             "warmup_epochs": 5, "patience": 0,
         })
         self.assertEqual(config["model"], {
             "hidden_dim": 256, "classifier_dim": 256, "ffn_dim": 2048,
-            "num_layers": 3, "num_heads": 4, "dropout": 0.1, "use_learned_graph": False,
-            "pair_readout": "concat",
+            "num_layers": 3, "dropout": 0.1, "architecture": "cartesian",
         })
 
     def test_c24_learning_rate_and_short_runs(self):
@@ -205,7 +212,8 @@ class TrainingStrategyTest(unittest.TestCase):
         invalid_settings = [("epochs", 0), ("patience", -1), ("batch_size", 0),
                             ("warmup_epochs", -1), ("warmup_epochs", 200),
                             ("lr", 0), ("lr", float("nan")),
-                            ("weight_decay", -1), ("clip_norm", 0)]
+                            ("weight_decay", -1), ("clip_norm", 0),
+                            ("max_pair_nodes", 0), ("max_pair_nodes", 1.5)]
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             for key, value in invalid_settings:

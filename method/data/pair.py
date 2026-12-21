@@ -1,7 +1,7 @@
 """按药对紧凑存放原子与化学键，供模型还原联合图输入。"""
 
 from itertools import accumulate
-from typing import NamedTuple, Sequence
+from typing import Iterator, NamedTuple, Sequence
 
 import torch
 from torch import Tensor
@@ -46,3 +46,30 @@ class DrugPairBatch(NamedTuple):
         return DrugPairBatch(self.features.to(device), self.bond_index.to(device),
                              self.bond_weight.to(device), self.pair_ptr.to(device),
                              self.split.to(device), self.max_atoms)
+
+    def chunks(self, max_pair_nodes: int | None) -> Iterator["DrugPairBatch"]:
+        """在 CPU 上按原子对数分块。保持药对顺序，超出预算的单个药对仍完整处理。"""
+        if max_pair_nodes is None:
+            yield self
+            return
+        if max_pair_nodes < 1:
+            raise ValueError("max_pair_nodes 必须为正数")
+        sizes = (self.split - self.pair_ptr[:-1]) * (self.pair_ptr[1:] - self.split)
+        first = total = 0
+        for index, size in enumerate(sizes.tolist()):
+            if index > first and total + size > max_pair_nodes:
+                yield self._slice(first, index)
+                first, total = index, 0
+            total += size
+        yield self if first == 0 else self._slice(first, len(sizes))
+
+    def _slice(self, first: int, end: int) -> "DrugPairBatch":
+        """截取连续药对，将原子、化学键和左右分子的边界统一改成块内编号。"""
+        ptr = self.pair_ptr[first:end + 1]
+        start, stop = int(ptr[0]), int(ptr[-1])
+        row = self.bond_index[0]
+        keep = (start <= row) & (row < stop)
+        return DrugPairBatch(
+            self.features[start:stop], self.bond_index[:, keep] - start, self.bond_weight[keep],
+            ptr - start, self.split[first:end] - start, int(ptr.diff().max()),
+        )

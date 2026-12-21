@@ -30,8 +30,28 @@ def assemble_pair(pairs: DrugPairBatch) -> tuple[Tensor, Tensor, Tensor, Tensor]
     return features.view(batch_size, width, atom_dim), bonds, padding, flat_atom
 
 
+def make_encoder(input_dim: int, hidden_dim: int, dropout: float) -> nn.Sequential:
+    """原子图与配对图使用相同的节点编码流程，输入维度分别为 75 和 150。"""
+    return nn.Sequential(
+        nn.Linear(input_dim, hidden_dim),
+        nn.LayerNorm(hidden_dim),
+        nn.ReLU(),
+        nn.Dropout(dropout),
+    )
+
+
+def make_classifier(input_dim: int, classifier_dim: int, num_classes: int, dropout: float) -> nn.Sequential:
+    return nn.Sequential(
+        nn.Linear(input_dim, classifier_dim),
+        nn.ReLU(),
+        nn.LayerNorm(classifier_dim),
+        nn.Dropout(dropout),
+        nn.Linear(classifier_dim, num_classes),
+    )
+
+
 class GraphRefinementBlock(nn.Module):
-    """在同一张联合图上传递消息，再用前馈网络更新每个原子。"""
+    """在给定邻接上传递消息，再用前馈网络更新每个节点。"""
 
     def __init__(self, hidden_dim: int, ffn_dim: int, dropout: float):
         super().__init__()
@@ -83,12 +103,7 @@ class MolBridge(nn.Module):
             raise ValueError("pair_readout 必须为 sum 或 concat")
         self.pair_readout = pair_readout
         self.use_learned_graph = use_learned_graph
-        self.atom_encoder = nn.Sequential(
-            nn.Linear(atom_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-        )
+        self.atom_encoder = make_encoder(atom_dim, hidden_dim, dropout)
         # 两种设置都沿用 C24 的初始化顺序，使后续共享层在相同种子下初值一致。
         edge_qk = nn.Linear(hidden_dim, 2 * hidden_dim)
         # 原注意力对合并的 Q/K/V 权重做 Xavier 初始化，保留其中 Q、K 的取值范围。
@@ -105,13 +120,7 @@ class MolBridge(nn.Module):
             GraphRefinementBlock(hidden_dim, ffn_dim, dropout) for _ in range(num_layers)
         )
         pair_dim = 2 * hidden_dim if pair_readout == "concat" else hidden_dim
-        self.classifier = nn.Sequential(
-            nn.Linear(pair_dim, classifier_dim),
-            nn.ReLU(),
-            nn.LayerNorm(classifier_dim),
-            nn.Dropout(dropout),
-            nn.Linear(classifier_dim, num_classes),
-        )
+        self.classifier = make_classifier(pair_dim, classifier_dim, num_classes, dropout)
 
     def joint_adjacency(self, atoms: Tensor, bonds: Tensor, padding_mask: Tensor) -> Tensor:
         """构造供所有图细化层共用的邻接矩阵。"""

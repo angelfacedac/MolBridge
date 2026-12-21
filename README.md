@@ -2,21 +2,16 @@
 
 MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 CSV 的列名为 `smile_1,smile_2,label`，标签从 0 开始。内置 Deng、Ryu 及 inductive 划分，数据位于根目录的 `data/`。
 
-## 模型如何计算
+## INV-004/OPT-003/1 · 在有序原子对之间传递消息
 
-1. RDKit 将分子转成原子特征和带自环的化学键图。75 维特征依次表示元素、度、隐式价、形式电荷、自由基电子、杂化、芳香性及氢数。每个分子保留全部原子，缓存原子特征与非零化学键坐标。数据加载器按药对紧凑拼接，返回 `pairs, labels`。
-2. `model(batch)` 将两个分子的化学键图放在同一张块对角矩阵中。默认关闭学习图，两个分子共享参数，各自沿化学键传播。单个药对也可用 `DrugPairBatch.from_pairs([(drug1, drug2)])` 打包。
-3. 三层 MGRM 每层先做 `Z = LayerNorm(H + A @ H)`，再做 `LayerNorm(Z + FFN(Z))`。每个原子的初始表示和三层输出相加，得到四个尺度的汇总表示。
-4. 分别对两个分子的真实原子求和，得到 `r1` 和 `r2`。默认按 CSV 的 `smile_1`、`smile_2` 顺序拼接后分类。交换输入顺序会交换向量的前后两半，预测可能改变。
+[config.yml](config.yml) 默认使用 `model.architecture: cartesian`。每个药对构成一张笛卡尔积图。
 
-在 [config.yml](config.yml) 中保持 `model.use_learned_graph: false`，用 `model.pair_readout` 切换读出方式。
+1. 按 CSV 的 `smile_1`、`smile_2` 顺序，将两侧原子的 75 维特征拼成 150 维，编码到 256 维。含 n 和 m 个原子的药物生成 n × m 个节点，只计算给定方向。
+2. 每条边固定一侧原子，另一侧沿一条化学键移动。图中只保留真实配对，去掉单分子缓存中的自环，再给每个配对节点加一个自环。多张图合并为一张块对角稀疏图，药对之间没有边。
+3. 在配对图上运行三轮 MGRM。以单通道的节点矩阵 Z 为例，消息为 `M = Z + A @ Z + Z @ B.T`，其中 A、B 只含化学键。每轮先算 `U = LayerNorm(Z + M)`，再算 `LayerNorm(U + FFN(U))`。自环与残差各保留一次。
+4. 将一个药对内所有节点的初始表示和三轮输出求和，送入分类器。每个药对只算一次交叉熵。
 
-| 实验 | pair_readout | 分类器输入 | 默认维度 |
-|---|---|---|---:|
-| INV-001/OPT-000/3 | `sum` | `r1 + r2` | 256 |
-| INV-001/OPT-000/4（默认） | `concat` | `torch.cat((r1, r2), dim=-1)` | 512 |
-
-按默认维度，拼接使分类器第一层增加 65,536 个权重。旧配置或权重缺少 `pair_readout` 时沿用 `sum`。复跑完整 C24 时使用 `use_learned_graph: true` 和 `pair_readout: sum`。
+旧的原子图配置和权重可继续重评。未指定 `architecture` 时沿用基线模型 MolBridge。
 
 源码集中在 `method/`。根目录的 `data/` 存放实验数据，`method/data/` 提供原子编码、分子图和数据加载代码。
 
@@ -27,7 +22,8 @@ MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 C
 | 按药对拼接原子与键坐标、记录药对边界 | [pair.py](method/data/pair.py) |
 | 读取药对 CSV、从缓存取图并组批 | [dataset.py](method/data/dataset.py) |
 | 加载分子缓存、构图并写回新分子 | [cache.py](method/data/cache.py) |
-| 将两种药组成联合图、传播消息并分类 | [model.py](method/model.py) |
+| 有序原子配对、笛卡尔积图、药对读出 | [cartesian.py](method/cartesian.py) |
+| 节点编码、MGRM、分类器与原子图基线 | [model.py](method/model.py) |
 | 训练、选模与重评 | [train.py](method/train.py) |
 | 计算评价指标、保存逐药对预测 | [metrics.py](method/metrics.py) |
 
@@ -41,7 +37,7 @@ python -m unittest discover -s tests
 python main.py --dataset Deng --fold 0
 ```
 
-默认参数在 [config.yml](config.yml)。直接执行 `python main.py` 会训练配置指定的数据集和全部折。可用 `--config path/to/config.yml` 指定配置，配置中的数据及输出目录相对于该文件。按药对在批内动态补齐，显存主要受最长药对影响，可调整 `training.batch_size`。
+快速验证使用上面的 `--fold 0`。直接执行 `python main.py` 会训练配置指定的全部折。可用 `--config path/to/config.yml` 指定配置，数据及输出目录相对于该文件。
 
 训练和重评在组建数据集前准备单分子缓存，默认保存在 `data/molecule_cache.pt`，自定义 `data_root` 时随数据目录移动。已有分子直接读取，新分子构图后合并写回。缓存只含分子输入，药对及标签仍从各划分的 CSV 读取。原子编码版本或 RDKit 版本改变时，会重建本次用到的分子。
 
@@ -54,7 +50,9 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt --device cpu
 
 ## 默认训练配置（C24）
 
-默认用 OPT-000/4 训练 Deng 的五次预设划分，使用 FP32、seed 42、AdamW，batch size 512、学习率峰值 0.005、weight decay 0.01、梯度裁剪最大范数 1.0，总计 200 轮，早停关闭（`patience: 0`）。直接运行 `python main.py` 即可使用该配置。
+默认使用 FP32、seed 42、AdamW，batch size 512、学习率峰值 0.005、weight decay 0.01、梯度裁剪最大范数 1.0，总计 200 轮，早停关闭（`patience: 0`）。
+
+`training.max_pair_nodes` 控制每块的真实配对节点数，默认 65,536，设为 `null` 可关闭分块。单个药对超出预算时独立计算，保留所有原子。各块的损失按药对数加权，整批只裁剪梯度和更新参数一次。修改分块大小可能改变 Dropout 的随机数序列。验证和重评按原顺序拼回每块的预测。
 
 学习率在每轮训练前设置。沿用 C24 搜索脚本的实际时序：第 1–5 轮从 0.001 线性升至 0.005，第 6 轮仍为 0.005，之后余弦下降，第 200 轮为 0。`warmup_epochs` 控制预热轮数，`clip_norm` 控制每批更新前的梯度裁剪。开启早停时，学习率仍按 `epochs` 的完整预算调度。
 
@@ -66,4 +64,4 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt --device cpu
 
 测试预测 CSV 中的 `prob_0`、`prob_1` 等列存储对应标签的预测概率。测试指标中的 `macro_auroc` 和 `macro_aupr` 对测试集实际出现的类别做一对其余的等权平均，AUPR 使用 average precision。只有一个真实类别时两项记为 `null`，跨折平均使用有定义的折。
 
-本版保留原论文的联合建图和 MGRM。实验使用完整分子、LayerNorm 分类头和上述验证集选模规则，从头训练并用本版生成的 `best.pt` 重评。历史配置和实验分支可通过 Git 查看。[重构前的代码](https://github.com/angelfacedac/MolBridge/tree/16d803098cffe7cd205412aecf859e57923a14ce)
+历史配置和实验分支可通过 Git 查看。[重构前的代码](https://github.com/angelfacedac/MolBridge/tree/16d803098cffe7cd205412aecf859e57923a14ce)
