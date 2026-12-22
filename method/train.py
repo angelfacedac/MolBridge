@@ -14,12 +14,13 @@ from tempfile import mkdtemp
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 import yaml
 
+from .cut_analysis import compare_cuts
 from .data import make_loader, prepare_molecule_cache, read_pairs
-from .metrics import classification_metrics, ranking_metrics, write_predictions
-from .model import MolBridge
+from .metrics import batch_loss, score_predictions, write_predictions
+from .model import MolBridge, assemble_pair
+from .policy import BridgePolicy
 
 
 def write_json(path, values):
@@ -34,12 +35,6 @@ def split_hashes(folder, splits):
     return hashes
 
 
-def batch_loss(scores, labels):
-    if scores.shape[1] == 1:
-        return F.binary_cross_entropy_with_logits(scores[:, 0], labels.float())
-    return F.cross_entropy(scores, labels)
-
-
 def learning_rate(epoch, *, peak_lr, epochs, warmup_epochs):
     """轮号从 1 开始，沿用 C24 搜索时实际执行的预热和余弦时序。"""
     if epoch <= warmup_epochs:
@@ -52,48 +47,69 @@ def learning_rate(epoch, *, peak_lr, epochs, warmup_epochs):
     return peak_lr * 0.5 * (1 + math.cos(angle))
 
 
-def train_epoch(model, loader, optimizer, device, *, clip_norm):
+def update_weights(net, optimizer, loss, clip_norm):
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(net.parameters(), clip_norm, error_if_nonfinite=True)
+    optimizer.step()
+
+
+def train_policy_epoch(model, policy, loader, optimizer, device, *, clip_norm):
+    """预测器保持固定。每个药对单独算收益，和该药对的采样路径配对。"""
+    model.eval()
+    model.zero_grad(set_to_none=True)
+    policy.train()
+    reward_sum = cut_count = 0.0
+    for pairs, labels in loader:
+        pairs, labels = pairs.to(device), labels.to(device)
+        if pairs.bridges.size(1) == 0:
+            continue  # 这一批全部无桥，没有可学习的动作。
+        optimizer.zero_grad(set_to_none=True)
+        full = assemble_pair(pairs)
+        path = policy(pairs, full, sample=True)
+        # 折扣为 1，中间各步的损失相消。用同一个关闭 Dropout 的预测器评分。
+        with torch.no_grad():
+            before = batch_loss(model(pairs, full), labels, reduction="none")
+            after = batch_loss(model(pairs, path.graph), labels, reduction="none")
+            reward = before - after
+        loss = -(reward * path.log_prob).mean()
+        update_weights(policy, optimizer, loss, clip_norm)
+        reward_sum += reward.sum().item()
+        cut_count += path.removed.sum().item()
+    return reward_sum / len(loader.dataset), cut_count / len(loader.dataset)
+
+
+@torch.no_grad()
+def greedy_graph(policy, pairs):
+    return policy(pairs, assemble_pair(pairs)).graph
+
+
+def train_epoch(model, loader, optimizer, device, *, clip_norm, policy=None):
     model.train()
+    if policy is not None:
+        policy.eval()
+        policy.zero_grad(set_to_none=True)
     total_loss = 0.0
     for pairs, labels in loader:
         pairs, labels = pairs.to(device), labels.to(device)
         optimizer.zero_grad(set_to_none=True)
-        scores = model(pairs)
+        scores = model(pairs) if policy is None else model(pairs, greedy_graph(policy, pairs))
         loss = batch_loss(scores, labels)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), clip_norm, error_if_nonfinite=True)
-        optimizer.step()
+        update_weights(model, optimizer, loss, clip_norm)
         total_loss += loss.item() * len(labels)
     return total_loss / len(loader.dataset)
 
 
 @torch.inference_mode()
-def evaluate(model, loader, device, *, collect_probabilities=False):
+def evaluate(model, loader, device, *, policy=None, collect_probabilities=False):
     model.eval()
-    predictions, labels = [], []
-    probability_batches = []
-    total_loss = 0.0
+    if policy is not None:
+        policy.eval()
+    scores, labels = [], []
     for pairs, target in loader:
-        pairs, target = pairs.to(device), target.to(device)
-        scores = model(pairs)
-        total_loss += batch_loss(scores, target).item() * len(target)
-        predicted = (scores[:, 0] > 0).long() if scores.shape[1] == 1 else scores.argmax(dim=1)
-        predictions.extend(predicted.cpu().tolist())
-        labels.extend(target.cpu().tolist())
-        if collect_probabilities:
-            if scores.shape[1] == 1:
-                positive = scores[:, 0].sigmoid()
-                probabilities = torch.stack((1 - positive, positive), dim=1)
-            else:
-                probabilities = scores.softmax(dim=1)
-            probability_batches.append(probabilities.cpu())
-    metrics = classification_metrics(labels, predictions)
-    metrics["loss"] = total_loss / len(labels)
-    probabilities = None
-    if collect_probabilities:
-        probabilities = torch.cat(probability_batches).numpy()
-        metrics.update(ranking_metrics(labels, probabilities))
-    return metrics, predictions, probabilities
+        pairs = pairs.to(device)
+        scores.append(model(pairs) if policy is None else model(pairs, greedy_graph(policy, pairs)))
+        labels.append(target.to(device))
+    return score_predictions(torch.cat(scores), torch.cat(labels), collect_probabilities=collect_probabilities)
 
 
 def prepare_splits(data_root, folder, splits, num_classes):
@@ -118,16 +134,35 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
     model = MolBridge(**saved["model_args"])
     model.load_state_dict(saved["weights"])
     model.to(device)
+    policy = None
+    if "policy_weights" in saved:
+        policy = BridgePolicy(**saved["policy_args"])
+        policy.load_state_dict(saved["policy_weights"])
+        policy.to(device)
     if output_dir is None:
         output_dir = Path(mkdtemp(prefix="eval-", dir=path.resolve().parent))
     results = {}
     for split, rows in records.items():
         loader = make_loader(rows, cache, saved)
-        results[split], predictions, probabilities = evaluate(model, loader, device, collect_probabilities=True)
+        if policy is None:
+            results[split], predictions, probabilities = evaluate(model, loader, device, collect_probabilities=True)
+        else:
+            report, predictions, probabilities = compare_cuts(
+                model, policy, loader, device, saved["seed"], output_dir / f"{split}_cuts.jsonl"
+            )
+            results[split] = report["policy"]
+            write_json(output_dir / f"{split}_controls.json", report)
         write_predictions(output_dir / f"{split}_predictions.csv", loader.dataset.records, predictions, probabilities)
     write_json(output_dir / "metrics.json", {"epoch": saved["epoch"], "scores": results, "split_sha256": hashes})
     print(f"评估目录 {output_dir}\n{results}", flush=True)
     return results
+
+
+def set_learning_rate(optimizer, epoch, peak_lr, epochs, warmup_epochs):
+    lr = learning_rate(epoch, peak_lr=peak_lr, epochs=epochs, warmup_epochs=warmup_epochs)
+    for group in optimizer.param_groups:
+        group["lr"] = lr
+    return lr
 
 
 def train_fold(config, dataset, fold, data_root, directory, device):
@@ -143,26 +178,45 @@ def train_fold(config, dataset, fold, data_root, directory, device):
     valid_loader = make_loader(records["val"], cache, settings)
     model = MolBridge(**model_args).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings["lr"], weight_decay=settings["weight_decay"])
+    strategy = config.get("policy")
+    pretrain = strategy["pretrain_epochs"] if strategy is not None else 0
+    policy = policy_optimizer = None
     best_f1, best_epoch = -1.0, 0
     directory.mkdir()
     hashes = split_hashes(folder, ["train", "val", *spec["test_splits"]])
     write_json(directory / "split_hashes.json", hashes)
     with (directory / "history.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["epoch", "lr", "train_loss", "val_loss", "val_accuracy", "val_macro_f1"])
+        columns = ["epoch", "lr", "train_loss", "val_loss", "val_accuracy", "val_macro_f1"]
+        writer.writerow(columns + (["policy_lr", "sample_reward", "sample_cuts"] if strategy else []))
         for epoch in range(1, settings["epochs"] + 1):
-            lr = learning_rate(epoch, peak_lr=settings["lr"], epochs=settings["epochs"],
-                               warmup_epochs=settings["warmup_epochs"])
-            for group in optimizer.param_groups:
-                group["lr"] = lr
-            loss = train_epoch(model, train_loader, optimizer, device, clip_norm=settings["clip_norm"])
-            metrics, _, _ = evaluate(model, valid_loader, device)
-            if not all(math.isfinite(value) for value in [loss, *metrics.values()]):
+            lr = set_learning_rate(optimizer, epoch, settings["lr"], settings["epochs"], settings["warmup_epochs"])
+            # 延迟初始化策略，保证完整图预训练的随机数顺序与 OPT-000/4 一致。
+            if strategy and epoch == pretrain + 1:
+                policy = BridgePolicy(**strategy["model"]).to(device)
+                policy_optimizer = torch.optim.AdamW(
+                    policy.parameters(), lr=strategy["lr"], weight_decay=settings["weight_decay"]
+                )
+            if policy is None:
+                extra = [None, None, None] if strategy else []
+                loss = train_epoch(model, train_loader, optimizer, device, clip_norm=settings["clip_norm"])
+            else:
+                policy_lr = set_learning_rate(policy_optimizer, epoch - pretrain, strategy["lr"],
+                                              settings["epochs"] - pretrain, settings["warmup_epochs"])
+                reward, cuts = train_policy_epoch(model, policy, train_loader, policy_optimizer, device,
+                                                  clip_norm=settings["clip_norm"])
+                extra = [policy_lr, reward, cuts]
+                loss = train_epoch(model, train_loader, optimizer, device, clip_norm=settings["clip_norm"],
+                                   policy=policy)
+            metrics, _, _ = evaluate(model, valid_loader, device, policy=policy)
+            if not all(math.isfinite(value) for value in [loss, *metrics.values(), *extra] if value is not None):
                 raise FloatingPointError("训练或验证指标出现非有限值。")
             score = metrics["macro_f1"]
-            writer.writerow([epoch, lr, loss, metrics["loss"], metrics["accuracy"], score])
+            writer.writerow([epoch, lr, loss, metrics["loss"], metrics["accuracy"], score, *extra])
             stream.flush()
             print(f"fold={fold} epoch={epoch} lr={lr:.6g} train_loss={loss:.4f} val_macro_f1={score:.4f}", flush=True)
+            if epoch <= pretrain:
+                continue  # 预训练尚无策略。选模和早停从两套网络首次完成交替更新后开始。
             if score > best_f1:
                 best_f1, best_epoch = score, epoch
                 saved = {
@@ -171,13 +225,17 @@ def train_fold(config, dataset, fold, data_root, directory, device):
                     "test_splits": spec["test_splits"], "batch_size": settings["batch_size"],
                     "num_workers": settings["num_workers"],
                 }
+                if policy is not None:
+                    saved.update(policy_weights=policy.state_dict(), policy_args=strategy["model"],
+                                 seed=settings["seed"])
                 temporary = directory / "best.tmp"
                 torch.save(saved, temporary)
                 temporary.replace(directory / "best.pt")
+                del saved
             if settings["patience"] and epoch - best_epoch >= settings["patience"]:
                 break
     # 释放训练模型和优化器占用的显存，再加载验证集选中的权重。
-    del model, optimizer, train_loader, valid_loader, cache
+    del model, optimizer, policy, policy_optimizer, train_loader, valid_loader, cache
     return evaluate_checkpoint(directory / "best.pt", data_root, device, output_dir=directory)
 
 
@@ -202,6 +260,17 @@ def train(config, dataset, folds, data_root, output_root, device):
     if (not all(math.isfinite(settings[key]) for key in ("lr", "weight_decay", "clip_norm"))
             or settings["lr"] <= 0 or settings["weight_decay"] < 0 or settings["clip_norm"] <= 0):
         raise ValueError("lr 和 clip_norm 必须为有限正数，weight_decay 必须为有限非负数。")
+    strategy = config.get("policy")
+    if strategy is not None:
+        if config["model"].get("use_learned_graph", True) or config["model"].get("pair_readout") != "concat":
+            raise ValueError("删桥实验要求关闭学习图并采用 concat 读出")
+        pretrain = strategy["pretrain_epochs"]
+        if type(pretrain) is not int or not 0 <= pretrain < settings["epochs"] - settings["warmup_epochs"]:
+            raise ValueError("pretrain_epochs 必须为非负整数，剩余轮数必须大于策略预热轮数")
+        if not math.isfinite(strategy["lr"]) or strategy["lr"] <= 0:
+            raise ValueError("策略学习率必须为有限正数")
+        with torch.random.fork_rng(devices=[]):
+            BridgePolicy(**strategy["model"])  # 在创建运行目录前校验网络参数。
     device = torch.device(device)
     if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())

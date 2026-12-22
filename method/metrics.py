@@ -3,12 +3,39 @@
 import csv
 
 import numpy as np
+import torch
+import torch.nn.functional as F
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
     precision_recall_fscore_support,
     roc_auc_score,
 )
+
+
+def batch_loss(scores, labels, *, reduction="mean"):
+    if scores.shape[1] == 1:
+        return F.binary_cross_entropy_with_logits(scores[:, 0], labels.float(), reduction=reduction)
+    return F.cross_entropy(scores, labels, reduction=reduction)
+
+
+def score_predictions(scores, labels, *, collect_probabilities=False):
+    """同一套指标用于验证、策略删边、完整图和每次随机删边。"""
+    predicted = (scores[:, 0] > 0).long() if scores.shape[1] == 1 else scores.argmax(dim=1)
+    predictions = predicted.tolist()
+    targets = labels.tolist()
+    metrics = classification_metrics(targets, predictions)
+    metrics["loss"] = batch_loss(scores, labels).item()
+    probabilities = None
+    if collect_probabilities:
+        if scores.shape[1] == 1:
+            positive = scores[:, 0].sigmoid()
+            probabilities = torch.stack((1 - positive, positive), dim=1)
+        else:
+            probabilities = scores.softmax(dim=1)
+        probabilities = probabilities.cpu().numpy()
+        metrics.update(ranking_metrics(targets, probabilities))
+    return metrics, predictions, probabilities
 
 
 def classification_metrics(labels, predictions):

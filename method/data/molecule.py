@@ -2,6 +2,7 @@
 
 from typing import NamedTuple
 
+import networkx as nx
 import torch
 from torch import Tensor
 
@@ -18,7 +19,7 @@ class MoleculeGraph(NamedTuple):
     def to_edges(self) -> "MoleculeEdges":
         """提取原邻接的非零位置，保留方向、自环和键权重。"""
         row, column = self.bonds.nonzero(as_tuple=True)
-        return MoleculeEdges(self.features, torch.stack((row, column)), self.bonds[row, column])
+        return MoleculeEdges.from_tensors(self.features, torch.stack((row, column)), self.bonds[row, column])
 
 
 class MoleculeEdges(NamedTuple):
@@ -27,6 +28,16 @@ class MoleculeEdges(NamedTuple):
     features: Tensor
     bond_index: Tensor
     bond_weight: Tensor
+    bridges: Tensor  # [桥边数, 2]，每条无向桥边只存一次。
+
+    @classmethod
+    def from_tensors(cls, features: Tensor, bond_index: Tensor, bond_weight: Tensor) -> "MoleculeEdges":
+        """从原始缓存派生桥边。删桥不会破坏环，其余桥边也仍然是桥。"""
+        graph = nx.Graph()
+        graph.add_edges_from((i, j) for i, j in bond_index.t().tolist() if i < j)
+        edges = sorted((min(i, j), max(i, j)) for i, j in nx.bridges(graph))
+        bridges = bond_index.new_tensor(edges).reshape(-1, 2)
+        return cls(features, bond_index, bond_weight, bridges)
 
 
 def molecule_graph(smiles: str) -> MoleculeGraph:

@@ -1,6 +1,7 @@
 """MolBridge 的原子级联合图与多尺度图细化模型。"""
 
 import math
+from typing import NamedTuple
 
 import torch
 from torch import Tensor, nn
@@ -9,7 +10,14 @@ from .data.molecule import ATOM_DIM
 from .data.pair import DrugPairBatch
 
 
-def assemble_pair(pairs: DrugPairBatch) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+class PairGraph(NamedTuple):
+    features: Tensor
+    bonds: Tensor
+    padding: Tensor
+    flat_atom: Tensor
+
+
+def assemble_pair(pairs: DrugPairBatch) -> PairGraph:
     """从紧凑批次直接生成 C24 的稠密输入，并返回真实原子的扁平索引。"""
     lengths = pairs.pair_ptr.diff()
     batch_size, width = len(lengths), pairs.max_atoms
@@ -27,7 +35,26 @@ def assemble_pair(pairs: DrugPairBatch) -> tuple[Tensor, Tensor, Tensor, Tensor]
     bonds = pairs.bond_weight.new_zeros((batch_size, width, width))
     bonds[pair_index[row], local_atom[row], local_atom[column]] = pairs.bond_weight
     padding = torch.arange(width, device=device)[None, :] >= lengths[:, None]
-    return features.view(batch_size, width, atom_dim), bonds, padding, flat_atom
+    return PairGraph(features.view(batch_size, width, atom_dim), bonds, padding, flat_atom)
+
+
+def atom_encoder(atom_dim: int, hidden_dim: int, dropout: float) -> nn.Sequential:
+    return nn.Sequential(
+        nn.Linear(atom_dim, hidden_dim),
+        nn.LayerNorm(hidden_dim),
+        nn.ReLU(),
+        nn.Dropout(dropout),
+    )
+
+
+def multiscale_features(atoms: Tensor, adjacency: Tensor, blocks: nn.ModuleList, flat_atom: Tensor) -> Tensor:
+    """策略和预测器共用这一计算过程，各自持有独立的 MGRM 参数。"""
+    real_indices = flat_atom if len(flat_atom) < atoms.size(0) * atoms.size(1) else None
+    multiscale = atoms
+    for block in blocks:
+        atoms = block(atoms, adjacency, real_indices)
+        multiscale = multiscale + atoms
+    return multiscale
 
 
 class GraphRefinementBlock(nn.Module):
@@ -83,12 +110,7 @@ class MolBridge(nn.Module):
             raise ValueError("pair_readout 必须为 sum 或 concat")
         self.pair_readout = pair_readout
         self.use_learned_graph = use_learned_graph
-        self.atom_encoder = nn.Sequential(
-            nn.Linear(atom_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-        )
+        self.atom_encoder = atom_encoder(atom_dim, hidden_dim, dropout)
         # 两种设置都沿用 C24 的初始化顺序，使后续共享层在相同种子下初值一致。
         edge_qk = nn.Linear(hidden_dim, 2 * hidden_dim)
         # 原注意力对合并的 Q/K/V 权重做 Xavier 初始化，保留其中 Q、K 的取值范围。
@@ -143,28 +165,18 @@ class MolBridge(nn.Module):
         if self.pair_readout == "sum":
             return atoms.masked_fill(padding_mask.unsqueeze(-1), 0).sum(dim=1)
 
-        # 右分子在整批中的起点减去药对起点，得到左分子的原子数。
-        left_lengths = batch.split - batch.pair_ptr[:-1]
         positions = torch.arange(atoms.size(1), device=atoms.device)
-        is_left = positions[None, :] < left_lengths[:, None]
+        is_left = positions[None, :] < batch.left_lengths[:, None]
         is_right = ~is_left & ~padding_mask
         left = atoms.masked_fill(~is_left.unsqueeze(-1), 0).sum(dim=1)
         right = atoms.masked_fill(~is_right.unsqueeze(-1), 0).sum(dim=1)
         return torch.cat((left, right), dim=-1)
 
-    def forward(self, batch: DrugPairBatch) -> Tensor:
-        """对一批药对建图、传播并分类，返回每个药对的类别分数。"""
-        atom_features, bonds, padding_mask, flat_atom = assemble_pair(batch)
+    def forward(self, batch: DrugPairBatch, graph: PairGraph | None = None) -> Tensor:
+        """默认用完整图，也可传入只屏蔽了部分桥边的图。"""
+        atom_features, bonds, padding_mask, flat_atom = assemble_pair(batch) if graph is None else graph
         atoms = self.atom_encoder(atom_features)
         adjacency = self.joint_adjacency(atoms, bonds, padding_mask)
-
-        # FFN 复用拼图时算出的真实原子索引。
-        real_indices = flat_atom if len(flat_atom) < padding_mask.numel() else None
-
-        # 读出同时使用初始特征与每一层的输出，保留不同传播深度的信息。
-        multiscale = atoms
-        for block in self.blocks:
-            atoms = block(atoms, adjacency, real_indices)
-            multiscale = multiscale + atoms
+        multiscale = multiscale_features(atoms, adjacency, self.blocks, flat_atom)
         pair_features = self.pool_pair(multiscale, padding_mask, batch)
         return self.classifier(pair_features)

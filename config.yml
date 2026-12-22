@@ -15,8 +15,18 @@ model:
   num_layers: 3
   num_heads: 4
   dropout: 0.1
-  use_learned_graph: false  # OPT-000/3 和 /4 都只用带自环的化学键图。
-  pair_readout: concat  # /3 用 sum 合并所有原子，/4 用 concat 分别求和再拼接。
+  use_learned_graph: false
+  pair_readout: concat  # 沿用 INV-001/OPT-000/4 的分侧求和与拼接。
+
+# INV-004/OPT-004/1。设为 policy: null 可单独复跑完整图基线。
+policy:
+  pretrain_epochs: 20  # 先只用完整图训练预测器。
+  lr: 0.001
+  model:
+    max_cuts: 4  # 每个药对两侧合计，允许一步都不删。
+    hidden_dim: 64
+    ffn_dim: 256
+    num_layers: 2
 
 training:
   seed: 42

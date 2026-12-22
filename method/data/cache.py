@@ -47,6 +47,7 @@ def prepare_molecule_cache(data_root: Path, smiles: Iterable[str]) -> dict[str, 
     path = data_root / CACHE_FILENAME
     requested = tuple(dict.fromkeys(smiles))
     version = (CACHE_VERSION, rdkit_version)
+    built = {}
     # 同一数据目录里的进程在锁内完成读、补齐和写回，避免丢掉其他运行新增的分子。
     with FileLock(f"{path}.lock"):
         molecules = _load_cache(path, version)
@@ -54,9 +55,11 @@ def prepare_molecule_cache(data_root: Path, smiles: Iterable[str]) -> dict[str, 
         for value in missing:
             try:
                 graph = molecule_graph(value).to_edges()
+                built[value] = graph
                 molecules[value] = (graph.features, graph.bond_index, graph.bond_weight)
             except (ValueError, RuntimeError) as exc:
                 raise ValueError(f"无效 SMILES {value!r}：{exc}") from exc
         if missing:
             _save_cache(path, version, molecules)
-    return {value: MoleculeEdges(*molecules[value]) for value in requested}
+    return {value: built[value] if value in built else MoleculeEdges.from_tensors(*molecules[value])
+            for value in requested}
