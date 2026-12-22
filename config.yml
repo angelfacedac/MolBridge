@@ -18,12 +18,14 @@ model:
   use_learned_graph: false
   pair_readout: concat  # 沿用 INV-001/OPT-000/4 的分侧求和与拼接。
 
-# INV-004/OPT-004/2。设为 policy: null 可单独复跑完整图基线。
+# INV-004/OPT-004/4。设为 policy: null 可单独复跑完整图基线。
 policy:
-  mode: soft_then_hard
-  pretrain_epochs: 100  # 软删边联合训练，剩余轮次只更新硬删边策略。
+  mode: sequential
+  pretrain_epochs: 20  # 先用完整图训练预测器，再交替更新策略和预测器。
+  positive_reward_scale: 2.0  # 只放大每个药对的回合正收益，设为 1.0 即 /1。
   lr: 0.002
   model:
+    max_cuts: 4
     hidden_dim: 64
     ffn_dim: 256
     num_layers: 2
@@ -37,6 +39,6 @@ training:
   weight_decay: 0.01
   clip_norm: 1.0
   epochs: 200
-  # 两阶段各自预热、余弦衰减。
+  # 两套优化器从各自启用时开始预热、余弦衰减。
   warmup_epochs: 5
   patience: 0  # 0 表示关闭早停，仍按验证 Macro-F1 保存最佳权重。

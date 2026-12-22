@@ -130,6 +130,11 @@ class SingleBridgeTests(unittest.TestCase):
 class TwoStageTrainingTests(unittest.TestCase):
     def setUp(self):
         self.cfg = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yml").read_text())
+        # /2 的归档配置不含正收益倍率，两个阶段都保持原来的训练规则。
+        self.cfg["policy"] = {
+            "mode": "soft_then_hard", "pretrain_epochs": 100, "lr": 0.002,
+            "model": {"hidden_dim": 64, "ffn_dim": 256, "num_layers": 2},
+        }
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -137,11 +142,10 @@ class TwoStageTrainingTests(unittest.TestCase):
     def run_training(self):
         train(self.cfg, "Deng", [0], self.root / "data", self.root / "runs", "cpu")
 
-    def test_two_stage_config(self):
+    def test_invalid_two_stage_settings(self):
         policy = self.cfg["policy"]
-        self.assertEqual(policy, {"mode": "soft_then_hard", "pretrain_epochs": 100, "lr": 0.002,
-                                  "model": {"hidden_dim": 64, "ffn_dim": 256, "num_layers": 2}})
         for obj, key, value in [(policy, "pretrain_epochs", 0), (policy, "pretrain_epochs", 195),
+                                (policy, "positive_reward_scale", 2.0),
                                 (policy, "mode", "unknown"), (policy["model"], "max_cuts", 1)]:
             with self.subTest(key=key), patch.dict(obj, {key: value}), self.assertRaises(ValueError):
                 self.run_training()

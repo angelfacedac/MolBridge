@@ -13,6 +13,27 @@ from .model import assemble_pair
 from .policy import cut_bridges
 
 
+class GreedyCuts:
+    """按药对累计实际送给预测器的切分结果，删多条边也只计一次。"""
+
+    def __init__(self, device):
+        self.cut_pairs = torch.zeros((), dtype=torch.long, device=device)
+        self.eligible = torch.zeros_like(self.cut_pairs)
+
+    @torch.no_grad()
+    def apply(self, policy, pairs):
+        path = policy(pairs, assemble_pair(pairs))
+        self.cut_pairs += path.removed.any(dim=1).sum()
+        self.eligible += (pairs.bridges[:, :, 0] >= 0).any(dim=1).sum()
+        return path.graph
+
+    @property
+    def stop_rate(self):
+        # 只统计有桥可删的药对，排除被迫停止的情况。
+        eligible = self.eligible.item()
+        return (eligible - self.cut_pairs.item()) / eligible if eligible else None
+
+
 def matched_random_cuts(batch, removed, generator):
     """每条桥边抽一个随机数，分侧取排名前 k 的边，k 由该药对该侧的策略决定。"""
     start = batch.bridges[:, :, 0]
@@ -135,16 +156,15 @@ def compare_cuts(model, policy, loader, device, seed, trace_path, *, pretrained=
 
     def evaluate_batches(batches):
         metrics, preds, probs = score_predictions(torch.cat(batches), targets, collect_probabilities=True)
-        if pretrained is not None:
-            correct = torch.tensor(preds) == targets
-            metrics["wrong_to_right"] = (~original_correct & correct).sum().item()
-            metrics["right_to_wrong"] = (original_correct & ~correct).sum().item()
+        correct = torch.tensor(preds) == targets
+        metrics["wrong_to_right"] = (~original_correct & correct).sum().item()
+        metrics["right_to_wrong"] = (original_correct & ~correct).sum().item()
         return metrics, preds, probs
 
     metrics, predictions, probabilities = evaluate_batches(scores["policy"])
+    full.update(wrong_to_right=0, right_to_wrong=0)
     report = {"policy": metrics, "full": full}
     if pretrained is not None:
-        full.update(wrong_to_right=0, right_to_wrong=0)
         for name in ("pretrain_soft", "pretrain_hard"):
             report[name] = evaluate_batches(scores[name])[0]
     repeats = [evaluate_batches(batches)[0] for batches in random_scores]

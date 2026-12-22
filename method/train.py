@@ -16,7 +16,7 @@ import numpy as np
 import torch
 import yaml
 
-from .cut_analysis import compare_cuts, record_pretraining
+from .cut_analysis import GreedyCuts, compare_cuts, record_pretraining
 from .data import make_loader, prepare_molecule_cache, read_pairs
 from .metrics import batch_loss, score_predictions, write_predictions
 from .model import MolBridge, assemble_pair
@@ -74,7 +74,7 @@ def train_soft_epoch(model, policy, loader, optimizer, policy_optimizer, device,
     return total_loss / len(loader.dataset)
 
 
-def train_policy_epoch(model, policy, loader, optimizer, device, *, clip_norm):
+def train_policy_epoch(model, policy, loader, optimizer, device, *, clip_norm, positive_reward_scale=1.0):
     """预测器保持固定。每个药对单独算收益，和该药对的采样路径配对。"""
     model.eval()
     model.zero_grad(set_to_none=True)
@@ -91,7 +91,10 @@ def train_policy_epoch(model, policy, loader, optimizer, device, *, clip_norm):
         with torch.no_grad():
             before = batch_loss(model(pairs, full), labels, reduction="none")
             after = batch_loss(model(pairs, path.graph), labels, reduction="none")
+            # /4 逐药对调整整个回合的净收益。直接 STOP 时前后图相同，收益仍为零。
             reward = before - after
+            if positive_reward_scale != 1.0:
+                reward = torch.where(reward > 0, reward * positive_reward_scale, reward)
         loss = -(reward * path.log_prob).mean()
         update_weights(policy, optimizer, loss, clip_norm)
         reward_sum += reward.sum().item()
@@ -99,21 +102,18 @@ def train_policy_epoch(model, policy, loader, optimizer, device, *, clip_norm):
     return reward_sum / len(loader.dataset), cut_count / len(loader.dataset)
 
 
-@torch.no_grad()
-def greedy_graph(policy, pairs):
-    return policy(pairs, assemble_pair(pairs)).graph
-
-
-def train_epoch(model, loader, optimizer, device, *, clip_norm, policy=None):
+def train_epoch(model, loader, optimizer, device, *, clip_norm, policy=None, greedy=None):
     model.train()
     if policy is not None:
+        if greedy is None:
+            greedy = GreedyCuts(device)
         policy.eval()
         policy.zero_grad(set_to_none=True)
     total_loss = 0.0
     for pairs, labels in loader:
         pairs, labels = pairs.to(device), labels.to(device)
         optimizer.zero_grad(set_to_none=True)
-        scores = model(pairs) if policy is None else model(pairs, greedy_graph(policy, pairs))
+        scores = model(pairs) if policy is None else model(pairs, greedy.apply(policy, pairs))
         loss = batch_loss(scores, labels)
         update_weights(model, optimizer, loss, clip_norm)
         total_loss += loss.item() * len(labels)
@@ -125,16 +125,22 @@ def evaluate(model, loader, device, *, policy=None, soft=False, collect_probabil
     model.eval()
     if policy is not None:
         policy.eval()
+    greedy = GreedyCuts(device)
     scores, labels = [], []
     for pairs, target in loader:
         pairs = pairs.to(device)
         if policy is None:
             scores.append(model(pairs))
         else:
-            graph = policy.soft_graph(pairs, assemble_pair(pairs)) if soft else greedy_graph(policy, pairs)
+            graph = policy.soft_graph(pairs, assemble_pair(pairs)) if soft else greedy.apply(policy, pairs)
             scores.append(model(pairs, graph))
         labels.append(target.to(device))
-    return score_predictions(torch.cat(scores), torch.cat(labels), collect_probabilities=collect_probabilities)
+    metrics, predictions, probabilities = score_predictions(
+        torch.cat(scores), torch.cat(labels), collect_probabilities=collect_probabilities
+    )
+    if policy is not None and not soft:
+        metrics["immediate_stop_rate_if_eligible"] = greedy.stop_rate
+    return metrics, predictions, probabilities
 
 
 def prepare_splits(data_root, folder, splits, num_classes):
@@ -214,6 +220,7 @@ def train_fold(config, dataset, fold, data_root, directory, device):
     strategy = config.get("policy")
     pretrain = strategy["pretrain_epochs"] if strategy is not None else 0
     two_stage = strategy is not None and strategy.get("mode") == "soft_then_hard"
+    sequential = strategy is not None and not two_stage
     policy = policy_optimizer = None
     if two_stage:
         policy = SingleBridgePolicy(**strategy["model"]).to(device)
@@ -224,10 +231,14 @@ def train_fold(config, dataset, fold, data_root, directory, device):
     with (directory / "history.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
         columns = ["epoch", "lr", "train_loss", "val_loss", "val_accuracy", "val_macro_f1"]
-        writer.writerow(columns + (["policy_lr", "sample_reward", "sample_cuts"] if strategy else []))
+        if strategy:
+            columns.extend(["policy_lr", "sample_reward", "sample_cuts"])
+        if sequential:
+            columns.extend(["train_cut_rate", "val_stop_rate"])
+        writer.writerow(columns)
         for epoch in range(1, settings["epochs"] + 1):
             soft = two_stage and epoch <= pretrain
-            lr = policy_lr = loss = reward = cuts = None
+            lr = policy_lr = loss = reward = cuts = train_cut_rate = None
             if not two_stage or soft:
                 lr = set_learning_rate(optimizer, epoch, settings["lr"],
                                        pretrain if soft else settings["epochs"], settings["warmup_epochs"])
@@ -239,7 +250,7 @@ def train_fold(config, dataset, fold, data_root, directory, device):
                     pretrain_weights = deepcopy(policy.state_dict())
                     record_pretraining(policy, valid_loader, device, directory / "val_pretrain.jsonl")
                 else:
-                    # /1 延迟初始化，保持完整图预训练的随机数顺序。
+                    # 逐步删边策略延迟初始化，保持完整图预训练的随机数顺序。
                     policy = BridgePolicy(**strategy["model"]).to(device)
             if policy is not None and epoch in (1, pretrain + 1):
                 # 软删边和 REINFORCE 各自从零动量、第一轮预热开始。
@@ -257,13 +268,19 @@ def train_fold(config, dataset, fold, data_root, directory, device):
             else:
                 policy_lr = set_learning_rate(policy_optimizer, epoch - pretrain, strategy["lr"],
                                               settings["epochs"] - pretrain, settings["warmup_epochs"])
-                reward, cuts = train_policy_epoch(model, policy, train_loader, policy_optimizer, device,
-                                                  clip_norm=settings["clip_norm"])
-                if not two_stage:  # 仅 /1 交替更新预测器。
+                reward, cuts = train_policy_epoch(
+                    model, policy, train_loader, policy_optimizer, device, clip_norm=settings["clip_norm"],
+                    positive_reward_scale=strategy.get("positive_reward_scale", 1.0),
+                )
+                if sequential:
+                    greedy = GreedyCuts(device)
                     loss = train_epoch(model, train_loader, optimizer, device, clip_norm=settings["clip_norm"],
-                                       policy=policy)
+                                       policy=policy, greedy=greedy)
+                    train_cut_rate = greedy.cut_pairs.item() / len(train_loader.dataset)
             metrics, _, _ = evaluate(model, valid_loader, device, policy=policy, soft=soft)
             extra = [policy_lr, reward, cuts] if strategy else []
+            if sequential:
+                extra.extend([train_cut_rate, metrics.get("immediate_stop_rate_if_eligible")])
             if not all(math.isfinite(value) for value in [loss, *metrics.values(), *extra] if value is not None):
                 raise FloatingPointError("训练或验证指标出现非有限值。")
             score = metrics["macro_f1"]
@@ -332,6 +349,11 @@ def train(config, dataset, folds, data_root, output_root, device):
         mode = strategy.get("mode", "sequential")
         if mode not in ("soft_then_hard", "sequential"):
             raise ValueError("policy.mode 只支持 soft_then_hard 或 sequential")
+        scale = strategy.get("positive_reward_scale", 1.0)
+        if type(scale) not in (int, float) or not math.isfinite(scale) or scale <= 0:
+            raise ValueError("positive_reward_scale 必须为有限正数")
+        if mode == "soft_then_hard" and scale != 1.0:
+            raise ValueError("只有 sequential 策略支持调整 positive_reward_scale")
         with torch.random.fork_rng(devices=[]):
             if mode == "soft_then_hard":
                 if pretrain <= settings["warmup_epochs"]:

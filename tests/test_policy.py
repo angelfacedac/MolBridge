@@ -11,8 +11,8 @@ from torch.utils.data import DataLoader
 from method.cut_analysis import matched_random_cuts
 from method.data import collate_pairs, molecule_graph
 from method.model import MolBridge, assemble_pair
-from method.policy import BridgePolicy, cut_bridges
-from method.train import batch_loss, train_epoch, train_policy_epoch
+from method.policy import BridgePolicy, Rollout, cut_bridges
+from method.train import batch_loss, evaluate, train_epoch, train_policy_epoch
 
 
 def make_batch(*pairs):
@@ -171,3 +171,33 @@ class BridgePolicyTests(unittest.TestCase):
         self.assertFalse(torch.equal(model.classifier[-1].weight, initial["classifier.4.weight"]))
         self.assertTrue(all(p.grad is None for p in self.policy.parameters()))
         torch.testing.assert_close(self.policy.state_dict(), reference.state_dict(), atol=0, rtol=0)
+
+    def test_positive_scale_weights_complete_paths_before_batch_mean(self):
+        """四个药对分别为多步正收益、负收益、直接 STOP、无桥。"""
+        samples = [(molecule_graph(a), molecule_graph("N"), 0) for a in ("CCCC", "CC", "CC", "C")]
+        loader = DataLoader(samples, batch_size=4, collate_fn=collate_pairs)
+        batch, _ = next(iter(loader))
+        removed = torch.tensor([[1, 1, 0], [1, 0, 0], [0, 0, 0], [0, 0, 0]], dtype=torch.bool)
+        graph = cut_bridges(assemble_pair(batch), batch.bridges, removed)
+        model = MolBridge(3, hidden_dim=8, ffn_dim=16, use_learned_graph=False)
+        before = torch.tensor([1., 1., 1., 1.])
+        after = torch.tensor([0.5, 2.5, 1., 1.])
+        for scale, expected in [(1., [0.5, -1.5, 0., 0.]), (2., [1., -1.5, 0., 0.])]:
+            with self.subTest(scale=scale):
+                log_prob = torch.tensor([-2., -1., -0.5, 0.], requires_grad=True)
+                path = Rollout(graph, removed, log_prob)
+                optimizer = torch.optim.SGD(self.policy.parameters(), lr=0.1)
+                with patch.object(self.policy, "forward", return_value=path), \
+                        patch("method.train.batch_loss", side_effect=[before, after]):
+                    reward, cuts = train_policy_epoch(model, self.policy, loader, optimizer, "cpu",
+                                                      clip_norm=1., positive_reward_scale=scale)
+                self.assertEqual(reward, sum(expected) / 4)
+                self.assertEqual(cuts, 3 / 4)
+                torch.testing.assert_close(log_prob.grad, -torch.tensor(expected) / 4)
+                self.assertTrue(all(p.grad is None for p in model.parameters()))
+
+    def test_validation_without_bridges_has_no_stop_rate(self):
+        loader = DataLoader([(molecule_graph("C1CC1"), molecule_graph("N"), 0)], collate_fn=collate_pairs)
+        model = MolBridge(2, hidden_dim=8, ffn_dim=16, use_learned_graph=False)
+        metrics, _, _ = evaluate(model, loader, "cpu", policy=self.policy)
+        self.assertIsNone(metrics["immediate_stop_rate_if_eligible"])
