@@ -1,4 +1,4 @@
-# MolBridge · INV-004/OPT-004/5
+# MolBridge · INV-004/OPT-004/6
 
 MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 CSV 的列名为 `smile_1,smile_2,label`，标签从 0 开始。内置 Deng、Ryu 及 inductive 划分，数据位于根目录的 `data/`。
 
@@ -10,14 +10,15 @@ MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 C
 2. **预测。** 独立的三层 MGRM 分别对两侧所有原子的第 0～3 轮表示求和，按 CSV 顺序拼接两个 256 维向量后分类。
 3. **给整条路径评分。** 固定预测器并关闭 Dropout。每个药对的收益为 `R = CE(完整图) − CE(最终图)`，直接停止时收益为 0。将收益乘以沿途所有采样动作的对数概率之和，取负的批均值作为 REINFORCE 损失。主动 STOP 计入路径，无桥可删或达到上限时直接结束。预测器仍使用普通交叉熵。
 
-[config.yml](config.yml) 默认启用 /5。旧实验可直接使用对应运行目录保存的配置。
+[config.yml](config.yml) 默认启用 /6。复跑 /1～/5 时可直接使用对应运行目录保存的配置。若从当前默认配置修改，请先把 `policy.sample_for_predictor` 设为 `false`，省略该字段也等效。
 
 | 实验 | 配置 |
 |---|---|
 | /1、/3 逐步删边 | `policy.mode: sequential`，省略 `positive_reward_scale` 或设为 1，预训练轮数由 `pretrain_epochs` 指定 |
 | /2 软删边后固定切一条 | `policy.mode: soft_then_hard`，预训练 100 轮，移除 `positive_reward_scale` 和 `policy.model.max_cuts`。先用软边权联合训练，再冻结预测器，仅更新策略 |
 | /4 逐步删边，正收益翻倍 | `policy.mode: sequential`，`policy.positive_reward_scale: 2.0` |
-| /5 统一动作分布 | `policy.mode: unified_softmax`，`policy.positive_reward_scale: 1.0` |
+| /5 统一动作分布，训练预测器时贪心 | `policy.mode: unified_softmax`，`policy.sample_for_predictor: false` |
+| /6 统一动作分布，训练预测器时重新采样 | `policy.mode: unified_softmax`，`policy.sample_for_predictor: true` |
 | 完整图基线 | `policy: null` |
 
 源码集中在 `method/`。根目录的 `data/` 存放实验数据，`method/data/` 提供原子编码、分子图和数据加载代码。
@@ -58,10 +59,12 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt --device cpu
 
 ## 交替训练与选模
 
-用 `python main.py --dataset Deng --fold 0` 在第 0 折运行 /5。默认 FP32、seed 42、batch size 512、AdamW、权重衰减 0.01、梯度裁剪上限 1.0。两套优化器从各自启用时开始预热 5 轮再余弦衰减，关闭早停。
+用 `python main.py --dataset Deng --fold 0` 在第 0 折运行 /6。默认 FP32、seed 42、batch size 512、AdamW、权重衰减 0.01、梯度裁剪上限 1.0。两套优化器从各自启用时开始预热 5 轮再余弦衰减，关闭早停。
 
 - **第 1～20 轮**仅用完整图训练预测器，峰值学习率 0.005。
-- **第 21～200 轮**每轮从完整图出发，逐步采样动作训练策略，默认峰值学习率 0.002。再固定策略，重新从完整图出发，逐步执行得分最高的动作来生成预测器的训练输入。STOP 并列最高时优先停止。验证和测试沿用相同的贪心规则。
+- **第 21～200 轮，第一遍更新策略。** 从完整图出发，逐步采样动作，用原始回合收益更新策略，默认峰值学习率 0.002。
+- **第二遍更新预测器。** 固定刚更新的策略，从完整图重新采样。若第一步抽到 STOP，就用完整图训练。否则用切分后的图计算交叉熵，只更新预测器。第二遍采样使用独立的随机数生成器，每折用 `training.seed + 1` 初始化一次，避免额外抽样改变 Dropout 和数据打乱的随机序列。
+- **验证与测试**始终贪心选择得分最高的动作，STOP 并列最高时优先停止。
 - **选模**只看交替训练阶段的验证 Macro-F1，同分保留首次。`best.pt` 保存入选轮次的预测器和策略权重及决策模式。
 
 搜索策略学习率时，将顶层 `validation_only` 设为 `true`，分别用 `policy.lr` 为 0.0005、0.001、0.002、0.005 的配置训练第 0 折。按各运行目录 `summary.json` 中的验证 Macro-F1 选最高分，同分先取较早轮次，再取较低学习率。仅对胜出的 `best.pt` 执行一次 `--evaluate`。
@@ -73,8 +76,8 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt --device cpu
 | 字段 | 含义 |
 |---|---|
 | `sample_reward` | 每个训练药对用于更新策略的平均回合收益，/4 已放大正收益 |
-| `sample_cuts` | 更新策略时每个训练药对平均采样删除的桥边数 |
-| `train_cut_rate` | 更新预测器时实际切断至少一条桥边的药对占全部训练药对的比例 |
+| `sample_cuts` | 第一遍更新策略时，每个训练药对平均采样删除的桥边数 |
+| `train_cut_rate` | 第二遍更新预测器时，实际切断至少一条桥边的药对占全部训练药对的比例。/5 按贪心结果统计，/6 按重新采样的结果统计 |
 | `val_stop_rate` | 有桥可删的验证药对中，第一步就停止的比例。无可选桥边时留空 |
 
 `test_controls.json` 用同一预测器比较完整图、策略切分和随机切分，记录相对完整图的错转对、对转错数量。测试集直接停止率见 `diagnostics.immediate_stop_rate_if_eligible`。逐药对的切分位置及分量大小见 `test_cuts.jsonl`。

@@ -19,9 +19,10 @@ model:
   use_learned_graph: false
   pair_readout: concat  # 沿用 INV-001/OPT-000/4 的分侧求和与拼接。
 
-# INV-004/OPT-004/5。设为 policy: null 可单独复跑完整图基线。
+# INV-004/OPT-004/6。设为 policy: null 可单独复跑完整图基线。
 policy:
   mode: unified_softmax  # STOP 和两侧剩余桥边一起做 Softmax。
+  sample_for_predictor: true  # 更新预测器时重新采样。设为 false 即 /5，验证和测试始终贪心。
   pretrain_epochs: 20  # 先用完整图训练预测器，再交替更新策略和预测器。
   positive_reward_scale: 1.0  # 沿用 /1 的原始回合收益。
   lr: 0.002

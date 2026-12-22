@@ -8,7 +8,7 @@ from unittest.mock import patch
 import torch
 from torch.utils.data import DataLoader
 
-from method.cut_analysis import matched_random_cuts
+from method.cut_analysis import PredictorCuts, matched_random_cuts
 from method.data import collate_pairs, molecule_graph
 from method.model import MolBridge, assemble_pair
 from method.policy import BridgePolicy, Rollout, UnifiedBridgePolicy, cut_bridges
@@ -24,6 +24,52 @@ class UnifiedBridgePolicyTests(unittest.TestCase):
         self.policy = UnifiedBridgePolicy(hidden_dim=8, ffn_dim=16)
         self.batch = make_batch(("CCC", "CO"))  # 左边两条桥，右边一条桥。
         self.graph = assemble_pair(self.batch)
+
+    def test_predictor_sampling_has_its_own_reproducible_random_stream(self):
+        state = torch.get_rng_state()
+        rng = torch.Generator().manual_seed(43)
+        cuts = PredictorCuts("cpu", generator=rng)
+        expected_rng = torch.Generator().manual_seed(43)
+        for _ in range(2):
+            before = rng.get_state()
+            ref = self.policy(self.batch, self.graph, sample=True, generator=expected_rng)
+            graph = cuts.apply(self.policy, self.batch)
+            torch.testing.assert_close(graph.bonds, ref.graph.bonds)
+            self.assertFalse(torch.equal(rng.get_state(), before))
+            self.assertTrue(torch.equal(rng.get_state(), expected_rng.get_state()))
+        self.assertTrue(torch.equal(torch.get_rng_state(), state))
+
+    def test_predictor_step_uses_sampled_graph_and_freezes_policy(self):
+        # 第一个药对切掉右侧桥，第二个直接 STOP，第三个无桥。对照手工切图的参数更新。
+        torch.manual_seed(42)
+        model = MolBridge(3, hidden_dim=8, ffn_dim=16, num_layers=1, dropout=0.,
+                          use_learned_graph=False, pair_readout="concat")
+        reference = deepcopy(model)
+        frozen = deepcopy(self.policy.state_dict())
+        samples = [(molecule_graph(a), molecule_graph(b), y)
+                   for a, b, y in [("CCC", "CO", 0), ("CC", "N", 1), ("C1CC1", "O", 2)]]
+        loader = DataLoader(samples, batch_size=3, collate_fn=collate_pairs)
+        batch, labels = next(iter(loader))
+        removed = torch.zeros_like(batch.bridges[:, :, 0], dtype=torch.bool)
+        removed[0, 2] = True
+        expected = cut_bridges(assemble_pair(batch), batch.bridges, removed)
+        loss = batch_loss(reference(batch, expected), labels)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(reference.parameters(), 1.)
+        torch.optim.SGD(reference.parameters(), lr=0.1).step()
+
+        cuts = PredictorCuts("cpu", generator=torch.Generator().manual_seed(43))
+        actions = [torch.tensor([[3], [0], [0]]), torch.zeros(3, 1, dtype=torch.long)]
+        with patch("torch.multinomial", side_effect=actions) as draw:
+            actual = train_epoch(model, loader, torch.optim.SGD(model.parameters(), lr=0.1), "cpu",
+                                 clip_norm=1., policy=self.policy, cuts=cuts)
+        self.assertEqual(draw.call_count, 2)
+        self.assertFalse(draw.call_args.args[0].requires_grad)
+        self.assertEqual(cuts.cut_pairs.item(), 1)
+        self.assertAlmostEqual(actual, loss.item())
+        torch.testing.assert_close(model.state_dict(), reference.state_dict(), atol=0, rtol=0)
+        self.assertTrue(all(p.grad is None for p in self.policy.parameters()))
+        torch.testing.assert_close(self.policy.state_dict(), frozen, atol=0, rtol=0)
 
     def test_sample_one_action_per_step_and_match_path_gradient(self):
         # 第一步四个动作等分，采样切右侧桥。第二步该桥即使得分最高也要排除。
@@ -172,7 +218,7 @@ class BridgePolicyTests(unittest.TestCase):
             return stops[step:step + 1], edges[step:step + 1]
 
         with patch.object(self.policy, "scores", side_effect=scores), \
-                patch("torch.rand_like", side_effect=[torch.tensor([0.9]), torch.tensor([0.1])]):
+                patch("torch.rand", side_effect=[torch.tensor([0.9]), torch.tensor([0.1])]):
             path = self.policy(batch, graph, sample=True)
         self.assertEqual(path.removed.sum().item(), 1)
         k = path.removed[0].nonzero().item()

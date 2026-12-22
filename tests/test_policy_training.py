@@ -68,13 +68,60 @@ class PolicyTrainingTests(unittest.TestCase):
     def test_unified_policy_defaults_and_unscaled_reward(self):
         self.assertEqual(self.default_policy, {
             "mode": "unified_softmax", "pretrain_epochs": 20, "lr": 0.002, "positive_reward_scale": 1.0,
+            "sample_for_predictor": True,
             "model": {"max_cuts": 4, "hidden_dim": 64, "ffn_dim": 256, "num_layers": 2},
         })
         self.config["policy"] = self.default_policy
         with patch.dict(self.default_policy, positive_reward_scale=2.), self.assertRaisesRegex(
                 ValueError, "positive_reward_scale"):
             self.run_training()
+        # /5 归档配置没有新开关，第二遍仍贪心。
+        self.config["policy"].pop("sample_for_predictor")
         self.check_greedy_rates(1.)
+
+    def test_invalid_predictor_sampling_settings(self):
+        for mode, value in [("unified_softmax", "false"), ("sequential", True), ("soft_then_hard", True)]:
+            with self.subTest(mode=mode, value=value), \
+                    patch.dict(self.default_policy, mode=mode, sample_for_predictor=value), \
+                    self.assertRaisesRegex(ValueError, "sample_for_predictor"):
+                self.config["policy"] = self.default_policy
+                self.run_training()
+        self.assertFalse((self.root / "runs").exists())
+
+    def test_two_independent_passes_then_greedy_validation_and_test(self):
+        self.config["policy"] = self.default_policy
+        self.use_tiny_config()
+        self.config["training"].update(batch_size=3, epochs=2, warmup_epochs=0)
+        original = UnifiedBridgePolicy.forward
+        calls = []
+
+        def observe(policy, batch, graph, *, sample=False, generator=None):
+            calls.append((policy.training, torch.is_grad_enabled(), sample))
+            if generator is not None:
+                self.assertEqual(generator.initial_seed(), 43)
+            # 两遍都必须从未删边的图出发。
+            for bonds, bridges in zip(graph.bonds, batch.bridges):
+                i, j = bridges[bridges[:, 0] >= 0].T
+                self.assertTrue((bonds[i, j] == 1).all())
+            return original(policy, batch, graph, sample=sample, generator=generator)
+
+        def draw(probs, count, *, generator):
+            # 第一遍对两个有桥的药对各删第一条。第二遍只对有三条桥的药对删第三条。
+            column = 1 if generator is None else 3
+            return (probs[:, column:column + 1] > 0).long() * column
+
+        with patch.object(UnifiedBridgePolicy, "forward", observe), \
+                patch("torch.multinomial", side_effect=draw), redirect_stdout(StringIO()):
+            self.run_training()
+        self.assertEqual(calls, [(True, True, True), (False, False, True),
+                                 (False, False, False), (False, False, False)])
+        fold, = (self.root / "runs").glob("*/fold-0")
+        with (fold / "history.csv").open() as stream:
+            pretrain, joint = csv.DictReader(stream)
+        self.assertEqual(pretrain["train_cut_rate"], "")
+        self.assertEqual(float(joint["sample_cuts"]), 2 / 3)
+        self.assertEqual(float(joint["train_cut_rate"]), 1 / 3)
+        self.assertTrue(torch.load(fold / "best.pt", weights_only=True)["sample_for_predictor"])
 
     def test_doubled_reward_and_greedy_rates(self):
         self.config["policy"].update(mode="sequential", positive_reward_scale=2.)

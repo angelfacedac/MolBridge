@@ -13,16 +13,22 @@ from .model import assemble_pair
 from .policy import cut_bridges
 
 
-class GreedyCuts:
+class PredictorCuts:
     """按药对累计实际送给预测器的切分结果，删多条边也只计一次。"""
 
-    def __init__(self, device):
+    def __init__(self, device, *, generator=None):
+        self.generator = generator
         self.cut_pairs = torch.zeros((), dtype=torch.long, device=device)
         self.eligible = torch.zeros_like(self.cut_pairs)
 
     @torch.no_grad()
     def apply(self, policy, pairs):
-        path = policy(pairs, assemble_pair(pairs))
+        full = assemble_pair(pairs)
+        if self.generator is None:
+            path = policy(pairs, full)
+        else:
+            # /6 用更新后的策略重新采样，第一遍的删边结果不带入这一遍。
+            path = policy(pairs, full, sample=True, generator=self.generator)
         self.cut_pairs += path.removed.any(dim=1).sum()
         self.eligible += (pairs.bridges[:, :, 0] >= 0).any(dim=1).sum()
         return path.graph

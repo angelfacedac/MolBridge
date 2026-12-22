@@ -16,7 +16,7 @@ import numpy as np
 import torch
 import yaml
 
-from .cut_analysis import GreedyCuts, compare_cuts, record_pretraining
+from .cut_analysis import PredictorCuts, compare_cuts, record_pretraining
 from .data import make_loader, prepare_molecule_cache, read_pairs
 from .metrics import batch_loss, score_predictions, write_predictions
 from .model import MolBridge, assemble_pair
@@ -109,18 +109,18 @@ def train_policy_epoch(model, policy, loader, optimizer, device, *, clip_norm, p
     return reward_sum / len(loader.dataset), cut_count / len(loader.dataset)
 
 
-def train_epoch(model, loader, optimizer, device, *, clip_norm, policy=None, greedy=None):
+def train_epoch(model, loader, optimizer, device, *, clip_norm, policy=None, cuts=None):
     model.train()
     if policy is not None:
-        if greedy is None:
-            greedy = GreedyCuts(device)
+        if cuts is None:
+            cuts = PredictorCuts(device)
         policy.eval()
         policy.zero_grad(set_to_none=True)
     total_loss = 0.0
     for pairs, labels in loader:
         pairs, labels = pairs.to(device), labels.to(device)
         optimizer.zero_grad(set_to_none=True)
-        scores = model(pairs) if policy is None else model(pairs, greedy.apply(policy, pairs))
+        scores = model(pairs) if policy is None else model(pairs, cuts.apply(policy, pairs))
         loss = batch_loss(scores, labels)
         update_weights(model, optimizer, loss, clip_norm)
         total_loss += loss.item() * len(labels)
@@ -132,7 +132,7 @@ def evaluate(model, loader, device, *, policy=None, soft=False, collect_probabil
     model.eval()
     if policy is not None:
         policy.eval()
-    greedy = GreedyCuts(device)
+    greedy = PredictorCuts(device)
     scores, labels = [], []
     for pairs, target in loader:
         pairs = pairs.to(device)
@@ -229,6 +229,11 @@ def train_fold(config, dataset, fold, data_root, directory, device):
     mode = strategy.get("mode", "sequential") if strategy is not None else None
     two_stage = mode == "soft_then_hard"
     sequential = strategy is not None and not two_stage
+    sample_for_predictor = sequential and strategy.get("sample_for_predictor", False)
+    # /6 只在每折开始时创建一次，第二遍采样不消耗 Dropout 和数据打乱的随机数。
+    predictor_rng = None
+    if sample_for_predictor:
+        predictor_rng = torch.Generator(device=device).manual_seed(settings["seed"] + 1)
     policy = policy_optimizer = None
     if two_stage:
         policy = SingleBridgePolicy(**strategy["model"]).to(device)
@@ -281,10 +286,10 @@ def train_fold(config, dataset, fold, data_root, directory, device):
                     positive_reward_scale=strategy.get("positive_reward_scale", 1.0),
                 )
                 if sequential:
-                    greedy = GreedyCuts(device)
+                    predictor_cuts = PredictorCuts(device, generator=predictor_rng)
                     loss = train_epoch(model, train_loader, optimizer, device, clip_norm=settings["clip_norm"],
-                                       policy=policy, greedy=greedy)
-                    train_cut_rate = greedy.cut_pairs.item() / len(train_loader.dataset)
+                                       policy=policy, cuts=predictor_cuts)
+                    train_cut_rate = predictor_cuts.cut_pairs.item() / len(train_loader.dataset)
             metrics, _, _ = evaluate(model, valid_loader, device, policy=policy, soft=soft)
             extra = [policy_lr, reward, cuts] if strategy else []
             if sequential:
@@ -309,7 +314,7 @@ def train_fold(config, dataset, fold, data_root, directory, device):
                 }
                 if policy is not None:
                     saved.update(policy_mode=mode, policy_weights=policy.state_dict(), policy_args=strategy["model"],
-                                 seed=settings["seed"])
+                                 seed=settings["seed"], sample_for_predictor=sample_for_predictor)
                 if two_stage:
                     saved.update(pretrain_epoch=pretrain, pretrain_policy_weights=pretrain_weights)
                 temporary = directory / "best.tmp"
@@ -359,6 +364,11 @@ def train(config, dataset, folds, data_root, output_root, device):
         mode = strategy.get("mode", "sequential")
         if mode not in POLICY_TYPES:
             raise ValueError(f"policy.mode 可选 {', '.join(POLICY_TYPES)}")
+        sample_for_predictor = strategy.get("sample_for_predictor", False)
+        if not isinstance(sample_for_predictor, bool):
+            raise ValueError("sample_for_predictor 必须为布尔值")
+        if sample_for_predictor and mode != "unified_softmax":
+            raise ValueError("sample_for_predictor 仅用于 unified_softmax 策略")
         scale = strategy.get("positive_reward_scale", 1.0)
         if type(scale) not in (int, float) or not math.isfinite(scale) or scale <= 0:
             raise ValueError("positive_reward_scale 必须为有限正数")
