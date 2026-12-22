@@ -76,8 +76,22 @@ class BridgePolicy(BridgeScorer):
         stop_logits = self.stop(stop_input).squeeze(-1)
         return stop_logits, edge_logits
 
+    def choose_action(self, stop_logits: Tensor, edge_logits: Tensor, active: Tensor, sample: bool):
+        """先用独立的停止概率做决定，再在两侧剩余桥边中选一条。"""
+        # 已结束的行不计入路径，给它们有限占位值，避免对全 -inf 做归一化。
+        edge_logits = edge_logits.masked_fill(~active[:, None], 0)
+        edge_log_prob = F.log_softmax(edge_logits, dim=1)
+        if sample:
+            stop = torch.rand_like(stop_logits) < stop_logits.sigmoid()
+            choice = torch.multinomial(edge_log_prob.exp(), 1)
+        else:
+            stop = stop_logits >= 0
+            choice = edge_logits.argmax(dim=1, keepdim=True)
+        cut_log_prob = F.logsigmoid(-stop_logits) + edge_log_prob.gather(1, choice).squeeze(1)
+        return stop, choice, torch.where(stop, F.logsigmoid(stop_logits), cut_log_prob)
+
     def forward(self, batch: DrugPairBatch, graph: PairGraph, *, sample: bool = False) -> Rollout:
-        """训练策略时采样，训练预测器和评估时按停止阈值及最高分贪心选边。"""
+        """训练策略时采样，训练预测器和评估时贪心选择。每次切分后重新打分。"""
         valid = batch.bridges[:, :, 0] >= 0
         removed = torch.zeros_like(valid)
         active = valid.any(dim=1)
@@ -87,26 +101,35 @@ class BridgePolicy(BridgeScorer):
             if not active.any():
                 break
             stop_logits, edge_logits = self.scores(batch, current, step)
-            # 两侧共用一次 softmax。已结束的行用有限占位值，避免对全 -inf 归一化。
-            available = valid & ~removed
-            edge_logits = edge_logits.masked_fill(~available, -torch.inf).masked_fill(~active[:, None], 0)
-            edge_log_prob = F.log_softmax(edge_logits, dim=1)
-            if sample:
-                stop = torch.rand_like(stop_logits) < stop_logits.sigmoid()
-                choice = torch.multinomial(edge_log_prob.exp(), 1)
-            else:
-                stop = stop_logits >= 0
-                choice = edge_logits.argmax(dim=1, keepdim=True)
+            edge_logits = edge_logits.masked_fill(~valid | removed, -torch.inf)
+            stop, choice, action_log_prob = self.choose_action(stop_logits, edge_logits, active, sample)
 
             # 主动停止计入路径概率。无桥可删或达到上限属于强制结束，无额外动作。
-            cut_log_prob = F.logsigmoid(-stop_logits) + edge_log_prob.gather(1, choice).squeeze(1)
-            action_log_prob = torch.where(stop, F.logsigmoid(stop_logits), cut_log_prob)
             log_prob = log_prob + torch.where(active, action_log_prob, 0.0)
             take = active & ~stop
             removed = removed | torch.zeros_like(removed).scatter_(1, choice, take[:, None])
             current = cut_bridges(graph, batch.bridges, removed)
             active = take & (valid & ~removed).any(dim=1)
         return Rollout(current, removed, log_prob)
+
+
+class UnifiedBridgePolicy(BridgePolicy):
+    """OPT-004/5：STOP 与两侧剩余桥边共享一个动作分布。"""
+
+    def choose_action(self, stop_logits: Tensor, edge_logits: Tensor, active: Tensor, sample: bool):
+        # 第 0 列是 STOP。已结束的药对只保留这一列，贪心时并列最高也优先停止。
+        edge_logits = edge_logits.masked_fill(~active[:, None], -torch.inf)
+        logits = torch.cat((stop_logits[:, None], edge_logits), dim=1)
+        log_probs = F.log_softmax(logits, dim=1)
+        if sample:
+            action = torch.multinomial(log_probs.exp(), 1)
+        else:
+            action = logits.argmax(dim=1, keepdim=True)
+        selected = log_probs.gather(1, action).squeeze(1)
+        # 动作 1 对应第 0 条桥边。停止行只需要一个合法的占位下标，不会执行切分。
+        stop = action.squeeze(1) == 0
+        choice = (action - 1).clamp_min(0)
+        return stop, choice, selected
 
 
 def soften_bridges(graph: PairGraph, bridges: Tensor, probabilities: Tensor) -> PairGraph:

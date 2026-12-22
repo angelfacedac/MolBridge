@@ -14,9 +14,9 @@ from unittest.mock import patch
 import torch
 import yaml
 
-from method.cut_analysis import describe_cuts
+from method.cut_analysis import compare_cuts, describe_cuts
 from method.data import make_loader
-from method.policy import BridgePolicy
+from method.policy import BridgePolicy, UnifiedBridgePolicy
 from method.train import evaluate, evaluate_checkpoint, prepare_splits, train, train_policy_epoch
 
 
@@ -42,6 +42,13 @@ class PolicyTrainingTests(unittest.TestCase):
     def run_training(self):
         train(self.config, "Deng", [0], self.root / "data", self.root / "runs", "cpu")
 
+    def use_tiny_config(self):
+        cfg = self.config
+        cfg["training"].update(epochs=3, warmup_epochs=1, batch_size=2)
+        cfg["model"].update(hidden_dim=8, ffn_dim=16, classifier_dim=8)
+        cfg["policy"]["pretrain_epochs"] = 1
+        cfg["policy"]["model"].update(hidden_dim=8, ffn_dim=16)
+
     def test_invalid_sequential_settings(self):
         policy = self.config["policy"]
         for obj, key, value in [(policy, "pretrain_epochs", 200), (policy, "lr", 0.),
@@ -58,17 +65,24 @@ class PolicyTrainingTests(unittest.TestCase):
                     self.run_training()
         self.assertFalse((self.root / "runs").exists())
 
-    def test_doubled_reward_and_greedy_rates(self):
-        cfg = self.config
+    def test_unified_policy_defaults_and_unscaled_reward(self):
         self.assertEqual(self.default_policy, {
-            "mode": "sequential", "pretrain_epochs": 20, "lr": 0.002, "positive_reward_scale": 2.0,
+            "mode": "unified_softmax", "pretrain_epochs": 20, "lr": 0.002, "positive_reward_scale": 1.0,
             "model": {"max_cuts": 4, "hidden_dim": 64, "ffn_dim": 256, "num_layers": 2},
         })
-        cfg["policy"] = self.default_policy
-        cfg["training"].update(epochs=3, warmup_epochs=1, batch_size=2)
-        cfg["policy"]["pretrain_epochs"] = 1
-        cfg["model"].update(hidden_dim=8, ffn_dim=16, classifier_dim=8)
-        cfg["policy"]["model"].update(hidden_dim=8, ffn_dim=16)
+        self.config["policy"] = self.default_policy
+        with patch.dict(self.default_policy, positive_reward_scale=2.), self.assertRaisesRegex(
+                ValueError, "positive_reward_scale"):
+            self.run_training()
+        self.check_greedy_rates(1.)
+
+    def test_doubled_reward_and_greedy_rates(self):
+        self.config["policy"].update(mode="sequential", positive_reward_scale=2.)
+        self.check_greedy_rates(2.)
+
+    def check_greedy_rates(self, scale):
+        cfg = self.config
+        self.use_tiny_config()
         original_scores = BridgePolicy.scores
 
         def scores(policy, batch, graph, step):
@@ -80,7 +94,7 @@ class PolicyTrainingTests(unittest.TestCase):
         with patch.object(BridgePolicy, "scores", scores), redirect_stdout(StringIO()), \
                 patch("method.train.train_policy_epoch", wraps=train_policy_epoch) as updates:
             self.run_training()
-        self.assertEqual([call.kwargs["positive_reward_scale"] for call in updates.call_args_list], [2., 2.])
+        self.assertEqual([call.kwargs["positive_reward_scale"] for call in updates.call_args_list], [scale, scale])
         fold, = (self.root / "runs").glob("*/fold-0")
         resolved = yaml.safe_load((fold.parent / "config.yml").read_text())
         self.assertEqual(resolved["policy"], cfg["policy"])
@@ -116,11 +130,30 @@ class PolicyTrainingTests(unittest.TestCase):
         self.assertEqual(trace["right"]["component_sizes"], [1, 1])
 
     def test_selected_pair_of_weights_and_all_controls_replay(self):
+        self.check_replay(BridgePolicy)
+
+    def test_unified_policy_checkpoint_replays_same_cuts_and_predictions(self):
+        self.config["policy"] = self.default_policy
+        self.check_replay(UnifiedBridgePolicy)
+
+    def test_lr_search_only_reports_validation_and_saves_both_networks(self):
+        self.config.update(policy=self.default_policy, validation_only=True)
+        self.use_tiny_config()
+        with patch("method.train.evaluate_checkpoint") as test, redirect_stdout(StringIO()):
+            self.run_training()
+        test.assert_not_called()
+        fold, = (self.root / "runs").glob("*/fold-0")
+        saved = torch.load(fold / "best.pt", weights_only=True)
+        summary = json.loads((fold.parent / "summary.json").read_text())
+        self.assertIn("weights", saved)
+        self.assertIn("policy_weights", saved)
+        self.assertEqual(summary["folds"]["0"]["val"],
+                         {"epoch": saved["epoch"], "macro_f1": saved["val_macro_f1"]})
+        self.assertFalse(list(fold.glob("test_*")))
+
+    def check_replay(self, expected_type):
         cfg = self.config
-        cfg["training"].update(epochs=3, warmup_epochs=1, batch_size=2)
-        cfg["model"].update(hidden_dim=8, ffn_dim=16, classifier_dim=8)
-        cfg["policy"].update(pretrain_epochs=1)
-        cfg["policy"]["model"].update(hidden_dim=8, ffn_dim=16)
+        self.use_tiny_config()
         snapshots = []
 
         def validate(model, loader, device, *, policy, soft):
@@ -135,13 +168,20 @@ class PolicyTrainingTests(unittest.TestCase):
             self.run_training()
         fold, = (self.root / "runs").glob("*/fold-0")
         saved = torch.load(fold / "best.pt", weights_only=True)
+        if expected_type is BridgePolicy:
+            # 模拟 /1 归档中尚未保存模式的权重。
+            saved.pop("policy_mode", None)
+            torch.save(saved, fold / "best.pt")
+        else:
+            self.assertEqual(saved["policy_mode"], "unified_softmax")
         self.assertIsNone(snapshots[0][1])
         self.assertEqual(saved["epoch"], 2)
         torch.testing.assert_close(saved["weights"], snapshots[1][0], atol=0, rtol=0)
         torch.testing.assert_close(saved["policy_weights"], snapshots[1][1], atol=0, rtol=0)
         with (fold / "history.csv").open() as stream:
             history = list(csv.DictReader(stream))
-        self.assertEqual([row["policy_lr"] for row in history], ["", "0.001", "0.001"])
+        lr = str(cfg["policy"]["lr"])
+        self.assertEqual([row["policy_lr"] for row in history], ["", lr, lr])
         report = json.loads((fold / "test_controls.json").read_text())
         self.assertEqual(report["policy"], json.loads((fold / "metrics.json").read_text())["scores"]["test"])
         self.assertEqual(report["full"].keys(), report["policy"].keys())
@@ -150,8 +190,9 @@ class PolicyTrainingTests(unittest.TestCase):
         for key in report["policy"]:
             values = [row[key] for row in random["repeats"]]
             self.assertEqual(random["summary"][key], {"mean": mean(values), "std": stdev(values)})
-        with redirect_stdout(StringIO()):
+        with redirect_stdout(StringIO()), patch("method.train.compare_cuts", wraps=compare_cuts) as compare:
             evaluate_checkpoint(fold / "best.pt", self.root / "data", "cpu")
+        self.assertIs(type(compare.call_args.args[1]), expected_type)
         replay, = fold.glob("eval-*")
         for name in ("test_cuts.jsonl", "test_controls.json", "test_predictions.csv", "metrics.json"):
             self.assertEqual((fold / name).read_bytes(), (replay / name).read_bytes())

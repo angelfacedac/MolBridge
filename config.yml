@@ -3,6 +3,7 @@ dataset: Deng
 data_root: data
 output_root: runs
 device: auto
+validation_only: false  # 搜索学习率时设为 true，选定最佳配置后再用 --evaluate 测试。
 datasets:
   Deng: {num_classes: 65, folds: [0, 1, 2, 3, 4], test_splits: [test]}
   Ryu: {num_classes: 86, folds: [0, 1, 2, 3, 4], test_splits: [test]}
@@ -18,11 +19,11 @@ model:
   use_learned_graph: false
   pair_readout: concat  # 沿用 INV-001/OPT-000/4 的分侧求和与拼接。
 
-# INV-004/OPT-004/4。设为 policy: null 可单独复跑完整图基线。
+# INV-004/OPT-004/5。设为 policy: null 可单独复跑完整图基线。
 policy:
-  mode: sequential
+  mode: unified_softmax  # STOP 和两侧剩余桥边一起做 Softmax。
   pretrain_epochs: 20  # 先用完整图训练预测器，再交替更新策略和预测器。
-  positive_reward_scale: 2.0  # 只放大每个药对的回合正收益，设为 1.0 即 /1。
+  positive_reward_scale: 1.0  # 沿用 /1 的原始回合收益。
   lr: 0.002
   model:
     max_cuts: 4

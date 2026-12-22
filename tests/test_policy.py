@@ -1,4 +1,4 @@
-"""桥边、两阶段动作概率和两个网络的梯度边界。"""
+"""桥边、两种逐步决策的动作概率和两个网络的梯度边界。"""
 
 import math
 import unittest
@@ -11,12 +11,76 @@ from torch.utils.data import DataLoader
 from method.cut_analysis import matched_random_cuts
 from method.data import collate_pairs, molecule_graph
 from method.model import MolBridge, assemble_pair
-from method.policy import BridgePolicy, Rollout, cut_bridges
+from method.policy import BridgePolicy, Rollout, UnifiedBridgePolicy, cut_bridges
 from method.train import batch_loss, evaluate, train_epoch, train_policy_epoch
 
 
 def make_batch(*pairs):
     return collate_pairs([(molecule_graph(a), molecule_graph(b), 0) for a, b in pairs])[0]
+
+
+class UnifiedBridgePolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.policy = UnifiedBridgePolicy(hidden_dim=8, ffn_dim=16)
+        self.batch = make_batch(("CCC", "CO"))  # 左边两条桥，右边一条桥。
+        self.graph = assemble_pair(self.batch)
+
+    def test_sample_one_action_per_step_and_match_path_gradient(self):
+        # 第一步四个动作等分，采样切右侧桥。第二步该桥即使得分最高也要排除。
+        scores = torch.tensor([[0., 0., 0., 0.], [1., 2., 3., 100.]], requires_grad=True)
+
+        def rescore(batch, current, step):
+            self.assertEqual((self.graph.bonds - current.bonds).sum().item(), 2 * step)
+            return scores[step, :1], scores[step:step + 1, 1:]
+
+        with patch.object(self.policy, "scores", side_effect=rescore), \
+                patch("torch.multinomial", side_effect=[torch.tensor([[3]]), torch.tensor([[0]])]) as draw:
+            path = self.policy(self.batch, self.graph, sample=True)
+        self.assertEqual(path.removed.tolist(), [[False, False, True]])
+        self.assertEqual(draw.call_count, 2)
+        first = scores[0].softmax(0)
+        second = scores[1, :3].softmax(0)
+        torch.testing.assert_close(draw.call_args_list[0].args[0][0], first)
+        torch.testing.assert_close(draw.call_args_list[1].args[0][0], torch.cat((second, torch.zeros(1))))
+        reference = (first[3] * second[0]).log()
+        torch.testing.assert_close(path.log_prob[0], reference)
+        torch.testing.assert_close(torch.autograd.grad(path.log_prob.sum(), scores),
+                                   torch.autograd.grad(reference, scores))
+
+    def test_greedy_compares_stop_with_each_edge(self):
+        # 第一步 STOP 得分为正但输给桥边。第二步 STOP 概率小于 50% 却排第一。
+        steps = [(torch.tensor([1.]), torch.tensor([[0., 2., 0.]])),
+                 (torch.tensor([0.1]), torch.tensor([[0., 99., 0.]]))]
+        with patch.object(self.policy, "scores", side_effect=steps):
+            path = self.policy(self.batch, self.graph)
+        self.assertEqual(path.removed.tolist(), [[False, True, False]])
+        expected = (torch.tensor([1., 0., 2., 0.]).log_softmax(0)[2]
+                    + torch.tensor([0.1, 0., 0.]).log_softmax(0)[0])
+        torch.testing.assert_close(path.log_prob[0], expected)
+
+        with patch.object(self.policy, "scores", return_value=(torch.zeros(1), torch.zeros(1, 3))):
+            tied = self.policy(self.batch, self.graph)
+        self.assertFalse(tied.removed.any())
+        self.assertAlmostEqual(tied.log_prob.item(), -math.log(4), places=6)
+
+    def test_padding_and_forced_end_do_not_add_actions(self):
+        batch = make_batch(("C1CC1", "O"), ("CC", "N"), ("CCCCC", "CCC"))
+        # 给补位极高的分数，确认无桥、只剩一条桥及触及上限的药对分别处理。
+        edges = torch.where(batch.bridges[:, :, 0] < 0, 100., 1.).requires_grad_()
+        stops = torch.zeros(3, requires_grad=True)
+        with patch.object(self.policy, "scores", return_value=(stops, edges)):
+            path = self.policy(batch, assemble_pair(batch))
+        self.assertEqual(path.removed.sum(1).tolist(), [0, 1, 4])
+        self.assertFalse(path.removed[batch.bridges[:, :, 0] < 0].any())
+
+        def log_cut(n):
+            return -math.log(n + math.exp(-1))
+
+        expected = [0., log_cut(1), sum(log_cut(n) for n in (6, 5, 4, 3))]
+        torch.testing.assert_close(path.log_prob, torch.tensor(expected))
+        path.log_prob.sum().backward()
+        self.assertEqual(stops.grad[0].item(), 0.)
+        self.assertFalse(edges.grad[batch.bridges[:, :, 0] < 0].any())
 
 
 class BridgePolicyTests(unittest.TestCase):
