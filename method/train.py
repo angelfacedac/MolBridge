@@ -16,11 +16,11 @@ import numpy as np
 import torch
 import yaml
 
-from .cut_analysis import compare_cuts
+from .cut_analysis import compare_cuts, record_pretraining
 from .data import make_loader, prepare_molecule_cache, read_pairs
 from .metrics import batch_loss, score_predictions, write_predictions
 from .model import MolBridge, assemble_pair
-from .policy import BridgePolicy
+from .policy import BridgePolicy, SingleBridgePolicy
 
 
 def write_json(path, values):
@@ -51,6 +51,27 @@ def update_weights(net, optimizer, loss, clip_norm):
     loss.backward()
     torch.nn.utils.clip_grad_norm_(net.parameters(), clip_norm, error_if_nonfinite=True)
     optimizer.step()
+
+
+def train_soft_epoch(model, policy, loader, optimizer, policy_optimizer, device, *, clip_norm):
+    """共享一次分类损失反传，边权可导，两个网络分别裁剪梯度。"""
+    model.train()
+    policy.train()
+    total_loss = 0.0
+    for pairs, labels in loader:
+        pairs, labels = pairs.to(device), labels.to(device)
+        optimizer.zero_grad(set_to_none=True)
+        policy_optimizer.zero_grad(set_to_none=True)
+        graph = policy.soft_graph(pairs, assemble_pair(pairs))
+        loss = batch_loss(model(pairs, graph), labels)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), clip_norm, error_if_nonfinite=True)
+        torch.nn.utils.clip_grad_norm_(policy.parameters(), clip_norm, error_if_nonfinite=True)
+        optimizer.step()
+        if pairs.bridges.size(1):
+            policy_optimizer.step()
+        total_loss += loss.item() * len(labels)
+    return total_loss / len(loader.dataset)
 
 
 def train_policy_epoch(model, policy, loader, optimizer, device, *, clip_norm):
@@ -100,14 +121,18 @@ def train_epoch(model, loader, optimizer, device, *, clip_norm, policy=None):
 
 
 @torch.inference_mode()
-def evaluate(model, loader, device, *, policy=None, collect_probabilities=False):
+def evaluate(model, loader, device, *, policy=None, soft=False, collect_probabilities=False):
     model.eval()
     if policy is not None:
         policy.eval()
     scores, labels = [], []
     for pairs, target in loader:
         pairs = pairs.to(device)
-        scores.append(model(pairs) if policy is None else model(pairs, greedy_graph(policy, pairs)))
+        if policy is None:
+            scores.append(model(pairs))
+        else:
+            graph = policy.soft_graph(pairs, assemble_pair(pairs)) if soft else greedy_graph(policy, pairs)
+            scores.append(model(pairs, graph))
         labels.append(target.to(device))
     return score_predictions(torch.cat(scores), torch.cat(labels), collect_probabilities=collect_probabilities)
 
@@ -134,9 +159,14 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
     model = MolBridge(**saved["model_args"])
     model.load_state_dict(saved["weights"])
     model.to(device)
-    policy = None
+    policy = pretrained = None
     if "policy_weights" in saved:
-        policy = BridgePolicy(**saved["policy_args"])
+        if saved.get("policy_mode") == "soft_then_hard":
+            pretrained = SingleBridgePolicy(**saved["policy_args"]).to(device)
+            pretrained.load_state_dict(saved["pretrain_policy_weights"])
+            policy = SingleBridgePolicy(**saved["policy_args"])
+        else:
+            policy = BridgePolicy(**saved["policy_args"])
         policy.load_state_dict(saved["policy_weights"])
         policy.to(device)
     if output_dir is None:
@@ -147,8 +177,11 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
         if policy is None:
             results[split], predictions, probabilities = evaluate(model, loader, device, collect_probabilities=True)
         else:
+            if pretrained is not None:
+                record_pretraining(pretrained, loader, device, output_dir / f"{split}_pretrain.jsonl")
             report, predictions, probabilities = compare_cuts(
-                model, policy, loader, device, saved["seed"], output_dir / f"{split}_cuts.jsonl"
+                model, policy, loader, device, saved["seed"], output_dir / f"{split}_cuts.jsonl",
+                pretrained=pretrained,
             )
             results[split] = report["policy"]
             write_json(output_dir / f"{split}_controls.json", report)
@@ -180,7 +213,10 @@ def train_fold(config, dataset, fold, data_root, directory, device):
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings["lr"], weight_decay=settings["weight_decay"])
     strategy = config.get("policy")
     pretrain = strategy["pretrain_epochs"] if strategy is not None else 0
+    two_stage = strategy is not None and strategy.get("mode") == "soft_then_hard"
     policy = policy_optimizer = None
+    if two_stage:
+        policy = SingleBridgePolicy(**strategy["model"]).to(device)
     best_f1, best_epoch = -1.0, 0
     directory.mkdir()
     hashes = split_hashes(folder, ["train", "val", *spec["test_splits"]])
@@ -190,33 +226,54 @@ def train_fold(config, dataset, fold, data_root, directory, device):
         columns = ["epoch", "lr", "train_loss", "val_loss", "val_accuracy", "val_macro_f1"]
         writer.writerow(columns + (["policy_lr", "sample_reward", "sample_cuts"] if strategy else []))
         for epoch in range(1, settings["epochs"] + 1):
-            lr = set_learning_rate(optimizer, epoch, settings["lr"], settings["epochs"], settings["warmup_epochs"])
-            # 延迟初始化策略，保证完整图预训练的随机数顺序与 OPT-000/4 一致。
+            soft = two_stage and epoch <= pretrain
+            lr = policy_lr = loss = reward = cuts = None
+            if not two_stage or soft:
+                lr = set_learning_rate(optimizer, epoch, settings["lr"],
+                                       pretrain if soft else settings["epochs"], settings["warmup_epochs"])
             if strategy and epoch == pretrain + 1:
-                policy = BridgePolicy(**strategy["model"]).to(device)
+                if two_stage:
+                    # 继承预训练最后一轮。预测器随后不再更新，策略另存一份供同权重对照。
+                    model.requires_grad_(False).eval()
+                    model.zero_grad(set_to_none=True)
+                    pretrain_weights = deepcopy(policy.state_dict())
+                    record_pretraining(policy, valid_loader, device, directory / "val_pretrain.jsonl")
+                else:
+                    # /1 延迟初始化，保持完整图预训练的随机数顺序。
+                    policy = BridgePolicy(**strategy["model"]).to(device)
+            if policy is not None and epoch in (1, pretrain + 1):
+                # 软删边和 REINFORCE 各自从零动量、第一轮预热开始。
                 policy_optimizer = torch.optim.AdamW(
                     policy.parameters(), lr=strategy["lr"], weight_decay=settings["weight_decay"]
                 )
-            if policy is None:
-                extra = [None, None, None] if strategy else []
+
+            if soft:
+                policy_lr = set_learning_rate(policy_optimizer, epoch, strategy["lr"], pretrain,
+                                              settings["warmup_epochs"])
+                loss = train_soft_epoch(model, policy, train_loader, optimizer, policy_optimizer, device,
+                                        clip_norm=settings["clip_norm"])
+            elif policy is None:
                 loss = train_epoch(model, train_loader, optimizer, device, clip_norm=settings["clip_norm"])
             else:
                 policy_lr = set_learning_rate(policy_optimizer, epoch - pretrain, strategy["lr"],
                                               settings["epochs"] - pretrain, settings["warmup_epochs"])
                 reward, cuts = train_policy_epoch(model, policy, train_loader, policy_optimizer, device,
                                                   clip_norm=settings["clip_norm"])
-                extra = [policy_lr, reward, cuts]
-                loss = train_epoch(model, train_loader, optimizer, device, clip_norm=settings["clip_norm"],
-                                   policy=policy)
-            metrics, _, _ = evaluate(model, valid_loader, device, policy=policy)
+                if not two_stage:  # 仅 /1 交替更新预测器。
+                    loss = train_epoch(model, train_loader, optimizer, device, clip_norm=settings["clip_norm"],
+                                       policy=policy)
+            metrics, _, _ = evaluate(model, valid_loader, device, policy=policy, soft=soft)
+            extra = [policy_lr, reward, cuts] if strategy else []
             if not all(math.isfinite(value) for value in [loss, *metrics.values(), *extra] if value is not None):
                 raise FloatingPointError("训练或验证指标出现非有限值。")
             score = metrics["macro_f1"]
             writer.writerow([epoch, lr, loss, metrics["loss"], metrics["accuracy"], score, *extra])
             stream.flush()
-            print(f"fold={fold} epoch={epoch} lr={lr:.6g} train_loss={loss:.4f} val_macro_f1={score:.4f}", flush=True)
+            progress = (f"lr={lr:.6g} train_loss={loss:.4f}" if loss is not None
+                        else f"policy_lr={policy_lr:.6g} reward={reward:.6g}")
+            print(f"fold={fold} epoch={epoch} {progress} val_macro_f1={score:.4f}", flush=True)
             if epoch <= pretrain:
-                continue  # 预训练尚无策略。选模和早停从两套网络首次完成交替更新后开始。
+                continue  # 预训练只记录验证曲线，进入硬删边阶段后才参与选模。
             if score > best_f1:
                 best_f1, best_epoch = score, epoch
                 saved = {
@@ -228,6 +285,9 @@ def train_fold(config, dataset, fold, data_root, directory, device):
                 if policy is not None:
                     saved.update(policy_weights=policy.state_dict(), policy_args=strategy["model"],
                                  seed=settings["seed"])
+                if two_stage:
+                    saved.update(policy_mode="soft_then_hard", pretrain_epoch=pretrain,
+                                 pretrain_policy_weights=pretrain_weights)
                 temporary = directory / "best.tmp"
                 torch.save(saved, temporary)
                 temporary.replace(directory / "best.pt")
@@ -269,8 +329,18 @@ def train(config, dataset, folds, data_root, output_root, device):
             raise ValueError("pretrain_epochs 必须为非负整数，剩余轮数必须大于策略预热轮数")
         if not math.isfinite(strategy["lr"]) or strategy["lr"] <= 0:
             raise ValueError("策略学习率必须为有限正数")
+        mode = strategy.get("mode", "sequential")
+        if mode not in ("soft_then_hard", "sequential"):
+            raise ValueError("policy.mode 只支持 soft_then_hard 或 sequential")
         with torch.random.fork_rng(devices=[]):
-            BridgePolicy(**strategy["model"])  # 在创建运行目录前校验网络参数。
+            if mode == "soft_then_hard":
+                if pretrain <= settings["warmup_epochs"]:
+                    raise ValueError("软删边预训练轮数必须大于预热轮数")
+                if "max_cuts" in strategy["model"]:
+                    raise ValueError("单桥策略每个有桥的药对固定切一条，请移除 max_cuts")
+                SingleBridgePolicy(**strategy["model"])
+            else:
+                BridgePolicy(**strategy["model"])
     device = torch.device(device)
     if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())

@@ -1,4 +1,4 @@
-"""固定同一个预测器，比较策略删边、完整图和两侧分别等量的随机删边。"""
+"""固定同一个预测器，比较完整图、策略删边与对应的随机对照。"""
 
 import json
 from collections import Counter, defaultdict
@@ -73,41 +73,85 @@ def describe_cuts(dataset, selections, path):
     }
 
 
+def uniform_single_cut(bridges, generator):
+    """在药对的全部有效桥边中等概率抽一条。末尾补位不参与，无桥行原样保留。"""
+    valid = bridges[:, :, 0] >= 0
+    n = valid.sum(1, keepdim=True)
+    choice = (torch.rand(n.shape, device=n.device, generator=generator, dtype=torch.float64) * n).long()
+    return valid & (torch.arange(valid.size(1), device=n.device) == choice)
+
+
 @torch.inference_mode()
-def compare_cuts(model, policy, loader, device, seed, trace_path):
+def record_pretraining(policy, loader, device, path):
+    """按原行序记录预训练策略的集中程度。无桥时没有概率分布。"""
+    policy.eval()
+    with path.open("w", encoding="utf-8") as stream:
+        for batch, _ in loader:
+            pairs = batch.to(device)
+            p = policy.log_probs(pairs, assemble_pair(pairs)).exp().cpu()
+            counts = (batch.bridges[:, :, 0] >= 0).sum(1)
+            for probs, n in zip(p, counts.tolist()):
+                row = {"bridges": n, "max_probability": probs.max().item() if n else None,
+                       "entropy": torch.special.entr(probs).sum().item() if n else None}
+                stream.write(json.dumps(row, allow_nan=False) + "\n")
+
+
+@torch.inference_mode()
+def compare_cuts(model, policy, loader, device, seed, trace_path, *, pretrained=None):
+    """各组只改变图，预测器、样本顺序和评价口径一致。"""
     model.eval()
     policy.eval()
-    seeds = [seed + k for k in range(10)]
+    scores = {"full": [], "policy": []}
+    if pretrained is not None:
+        pretrained.eval()
+        scores.update(pretrain_soft=[], pretrain_hard=[])
+
+    seeds = [seed + k for k in range(100 if pretrained is not None else 10)]
     generators = [torch.Generator(device=device).manual_seed(s) for s in seeds]
-    labels_by_batch, full_scores, policy_scores, selections = [], [], [], []
     random_scores = [[] for _ in seeds]
+    labels_by_batch, selections = [], []
     for batch, labels in loader:
         pairs = batch.to(device)
         graph = assemble_pair(pairs)
         path = policy(pairs, graph)
-        labels_by_batch.append(labels.to(device))
-        full_scores.append(model(pairs, graph))
-        policy_scores.append(model(pairs, path.graph))
+        labels_by_batch.append(labels)
+        scores["full"].append(model(pairs, graph).cpu())
+        scores["policy"].append(model(pairs, path.graph).cpu())
+        if pretrained is not None:
+            scores["pretrain_soft"].append(model(pairs, pretrained.soft_graph(pairs, graph)).cpu())
+            scores["pretrain_hard"].append(model(pairs, pretrained(pairs, graph).graph).cpu())
         selections.extend(edges[mask].tolist() for edges, mask in zip(batch.bridges, path.removed.cpu()))
-        for scores, generator in zip(random_scores, generators):
-            mask = matched_random_cuts(pairs, path.removed, generator)
-            scores.append(model(pairs, cut_bridges(graph, pairs.bridges, mask)))
-
-    targets = torch.cat(labels_by_batch)
-
-    def evaluate_batches(batches):
-        return score_predictions(torch.cat(batches), targets, collect_probabilities=True)
+        for batches, generator in zip(random_scores, generators):
+            if pretrained is None:
+                mask = matched_random_cuts(pairs, path.removed, generator)
+            else:
+                mask = uniform_single_cut(pairs.bridges, generator)
+            batches.append(model(pairs, cut_bridges(graph, pairs.bridges, mask)).cpu())
 
     # 每次重复先拼齐整个测试集再算指标，不平均概率，也不按批次平均 F1。
-    metrics, predictions, probabilities = evaluate_batches(policy_scores)
-    repeats = [evaluate_batches(scores)[0] for scores in random_scores]
+    targets = torch.cat(labels_by_batch)
+    full, original, _ = score_predictions(torch.cat(scores["full"]), targets, collect_probabilities=True)
+    original_correct = torch.tensor(original) == targets
+
+    def evaluate_batches(batches):
+        metrics, preds, probs = score_predictions(torch.cat(batches), targets, collect_probabilities=True)
+        if pretrained is not None:
+            correct = torch.tensor(preds) == targets
+            metrics["wrong_to_right"] = (~original_correct & correct).sum().item()
+            metrics["right_to_wrong"] = (original_correct & ~correct).sum().item()
+        return metrics, preds, probs
+
+    metrics, predictions, probabilities = evaluate_batches(scores["policy"])
+    report = {"policy": metrics, "full": full}
+    if pretrained is not None:
+        full.update(wrong_to_right=0, right_to_wrong=0)
+        for name in ("pretrain_soft", "pretrain_hard"):
+            report[name] = evaluate_batches(scores[name])[0]
+    repeats = [evaluate_batches(batches)[0] for batches in random_scores]
     summary = {}
     for key in metrics:
         values = [row[key] for row in repeats if row[key] is not None]
         summary[key] = {"mean": mean(values) if values else None, "std": stdev(values) if len(values) > 1 else None}
-    report = {
-        "policy": metrics, "full": evaluate_batches(full_scores)[0],
-        "random": {"seeds": seeds, "summary": summary, "repeats": repeats},
-        "diagnostics": describe_cuts(loader.dataset, selections, trace_path),
-    }
+    report["random"] = {"seeds": seeds, "summary": summary, "repeats": repeats}
+    report["diagnostics"] = describe_cuts(loader.dataset, selections, trace_path)
     return report, predictions, probabilities

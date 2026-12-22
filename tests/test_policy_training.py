@@ -31,13 +31,17 @@ class PolicyTrainingTests(unittest.TestCase):
             (self.folder / f"{name}.csv").write_text(content)
         self.config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yml").read_text())
 
+        # /1 的归档配置没有 mode，沿用旧入口验证兼容性。
+        self.config["policy"] = {
+            "pretrain_epochs": 20, "lr": 0.001,
+            "model": {"max_cuts": 4, "hidden_dim": 64, "ffn_dim": 256, "num_layers": 2},
+        }
+
     def run_training(self):
         train(self.config, "Deng", [0], self.root / "data", self.root / "runs", "cpu")
 
-    def test_default_and_invalid_settings(self):
+    def test_invalid_sequential_settings(self):
         policy = self.config["policy"]
-        self.assertEqual(policy, {"pretrain_epochs": 20, "lr": 0.001,
-                                  "model": {"max_cuts": 4, "hidden_dim": 64, "ffn_dim": 256, "num_layers": 2}})
         for obj, key, value in [(policy, "pretrain_epochs", 200), (policy, "lr", 0.),
                                 (policy["model"], "max_cuts", 0), (self.config["model"], "pair_readout", "sum"),
                                 (self.config["model"], "use_learned_graph", True)]:
@@ -70,7 +74,8 @@ class PolicyTrainingTests(unittest.TestCase):
         cfg["policy"]["model"].update(hidden_dim=8, ffn_dim=16)
         snapshots = []
 
-        def validate(model, loader, device, *, policy):
+        def validate(model, loader, device, *, policy, soft):
+            self.assertFalse(soft)
             result = evaluate(model, loader, device, policy=policy)
             snapshots.append((deepcopy(model.state_dict()), deepcopy(policy.state_dict()) if policy else None))
             # 预训练成绩最高但没有策略。两次交替训练同分，应选择较早的一次。
