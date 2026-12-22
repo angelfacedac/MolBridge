@@ -160,23 +160,27 @@ class MolBridge(nn.Module):
         padded_edges = padding_mask.unsqueeze(1) | padding_mask.unsqueeze(2)
         return adjacency.masked_fill(padded_edges, 0)
 
-    def pool_pair(self, atoms: Tensor, padding_mask: Tensor, batch: DrugPairBatch) -> Tensor:
+    def pool_pair(self, atoms: Tensor, padding_mask: Tensor, left_lengths: Tensor) -> Tensor:
         """对多尺度原子表示求和，concat 按输入顺序拼接两个分子向量。"""
         if self.pair_readout == "sum":
             return atoms.masked_fill(padding_mask.unsqueeze(-1), 0).sum(dim=1)
 
         positions = torch.arange(atoms.size(1), device=atoms.device)
-        is_left = positions[None, :] < batch.left_lengths[:, None]
+        is_left = positions[None, :] < left_lengths[:, None]
         is_right = ~is_left & ~padding_mask
         left = atoms.masked_fill(~is_left.unsqueeze(-1), 0).sum(dim=1)
         right = atoms.masked_fill(~is_right.unsqueeze(-1), 0).sum(dim=1)
         return torch.cat((left, right), dim=-1)
 
-    def forward(self, batch: DrugPairBatch, graph: PairGraph | None = None) -> Tensor:
-        """默认用完整图，也可传入只屏蔽了部分桥边的图。"""
-        atom_features, bonds, padding_mask, flat_atom = assemble_pair(batch) if graph is None else graph
+    def predict_graph(self, graph: PairGraph, left_lengths: Tensor) -> Tensor:
+        """完整图与试删图共用预测过程。一个药对的多个候选只需复制图和左右分界。"""
+        atom_features, bonds, padding_mask, flat_atom = graph
         atoms = self.atom_encoder(atom_features)
         adjacency = self.joint_adjacency(atoms, bonds, padding_mask)
         multiscale = multiscale_features(atoms, adjacency, self.blocks, flat_atom)
-        pair_features = self.pool_pair(multiscale, padding_mask, batch)
+        pair_features = self.pool_pair(multiscale, padding_mask, left_lengths)
         return self.classifier(pair_features)
+
+    def forward(self, batch: DrugPairBatch, graph: PairGraph | None = None) -> Tensor:
+        """默认用完整图，也可传入只屏蔽了部分桥边的图。"""
+        return self.predict_graph(assemble_pair(batch) if graph is None else graph, batch.left_lengths)

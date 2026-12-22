@@ -117,13 +117,18 @@ class BridgePolicy(BridgeScorer):
 
 
 class UnifiedBridgePolicy(BridgePolicy):
-    """OPT-004/5、/6：STOP 与两侧剩余桥边共享一个动作分布。"""
+    """OPT-004/5～7：STOP 与两侧剩余桥边共享一个动作分布。"""
+
+    @staticmethod
+    def action_logits(stop_logits: Tensor, edge_logits: Tensor) -> Tensor:
+        """第 0 列为 STOP，不可选的桥边得分已置为 -inf。"""
+        return torch.cat((stop_logits[:, None], edge_logits), dim=1)
 
     def choose_action(self, stop_logits: Tensor, edge_logits: Tensor, active: Tensor, sample: bool,
                       generator: torch.Generator | None = None):
-        # 第 0 列是 STOP。已结束的药对只保留这一列，贪心时并列最高也优先停止。
+        # 已结束的药对只保留 STOP，贪心时并列最高也优先停止。
         edge_logits = edge_logits.masked_fill(~active[:, None], -torch.inf)
-        logits = torch.cat((stop_logits[:, None], edge_logits), dim=1)
+        logits = self.action_logits(stop_logits, edge_logits)
         log_probs = F.log_softmax(logits, dim=1)
         if sample:
             action = torch.multinomial(log_probs.exp(), 1, generator=generator)

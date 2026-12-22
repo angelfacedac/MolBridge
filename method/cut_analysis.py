@@ -27,7 +27,7 @@ class PredictorCuts:
         if self.generator is None:
             path = policy(pairs, full)
         else:
-            # /6 用更新后的策略重新采样，第一遍的删边结果不带入这一遍。
+            # /6、/7 用更新后的策略重新采样，第一遍的删边结果不带入这一遍。
             path = policy(pairs, full, sample=True, generator=self.generator)
         self.cut_pairs += path.removed.any(dim=1).sum()
         self.eligible += (pairs.bridges[:, :, 0] >= 0).any(dim=1).sum()

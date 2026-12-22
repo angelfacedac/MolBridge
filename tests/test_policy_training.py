@@ -68,16 +68,26 @@ class PolicyTrainingTests(unittest.TestCase):
     def test_unified_policy_defaults_and_unscaled_reward(self):
         self.assertEqual(self.default_policy, {
             "mode": "unified_softmax", "pretrain_epochs": 20, "lr": 0.002, "positive_reward_scale": 1.0,
-            "sample_for_predictor": True,
+            "sample_for_predictor": True, "objective": "expected_immediate_reward",
             "model": {"max_cuts": 4, "hidden_dim": 64, "ffn_dim": 256, "num_layers": 2},
         })
         self.config["policy"] = self.default_policy
         with patch.dict(self.default_policy, positive_reward_scale=2.), self.assertRaisesRegex(
                 ValueError, "positive_reward_scale"):
             self.run_training()
-        # /5 归档配置没有新开关，第二遍仍贪心。
+        # /5 归档配置没有这两个字段，第一遍使用 REINFORCE，第二遍仍贪心。
+        self.config["policy"].pop("objective")
         self.config["policy"].pop("sample_for_predictor")
         self.check_greedy_rates(1.)
+
+    def test_invalid_objective_settings(self):
+        self.config["policy"] = self.default_policy
+        for settings in [{"objective": "unknown"}, {"sample_for_predictor": False},
+                         {"mode": "sequential", "sample_for_predictor": False}]:
+            with self.subTest(settings=settings), patch.dict(self.default_policy, settings), \
+                    self.assertRaisesRegex(ValueError, "objective|expected_immediate_reward"):
+                self.run_training()
+        self.assertFalse((self.root / "runs").exists())
 
     def test_invalid_predictor_sampling_settings(self):
         for mode, value in [("unified_softmax", "false"), ("sequential", True), ("soft_then_hard", True)]:
@@ -90,6 +100,7 @@ class PolicyTrainingTests(unittest.TestCase):
 
     def test_two_independent_passes_then_greedy_validation_and_test(self):
         self.config["policy"] = self.default_policy
+        self.default_policy.pop("objective")  # /6 归档配置
         self.use_tiny_config()
         self.config["training"].update(batch_size=3, epochs=2, warmup_epochs=0)
         original = UnifiedBridgePolicy.forward
@@ -122,6 +133,35 @@ class PolicyTrainingTests(unittest.TestCase):
         self.assertEqual(float(joint["sample_cuts"]), 2 / 3)
         self.assertEqual(float(joint["train_cut_rate"]), 1 / 3)
         self.assertTrue(torch.load(fold / "best.pt", weights_only=True)["sample_for_predictor"])
+
+    def test_all_actions_only_in_first_pass_and_log_distinct_counts(self):
+        self.config["policy"] = self.default_policy
+        self.use_tiny_config()
+        self.config["training"].update(batch_size=3, epochs=2, warmup_epochs=0)
+
+        def draw(probs, count, *, generator=None):
+            if generator is None:
+                # 第一遍直接停止，仍要试删全部 2 + 3 条有效桥边。
+                return torch.zeros_like(probs[:, :1], dtype=torch.long)
+            self.assertEqual(generator.initial_seed(), 43)
+            self.assertFalse(torch.is_grad_enabled())
+            # 第二遍从完整图开始，只删除有三条桥的药对的第三条。
+            return (probs[:, 3:4] > 0).long() * 3
+
+        with patch("torch.multinomial", side_effect=draw) as sample, redirect_stdout(StringIO()):
+            self.run_training()
+        self.assertEqual(sample.call_count, 3)  # 第一遍一次，第二遍两次，验证和测试都不采样。
+        fold, = (self.root / "runs").glob("*/fold-0")
+        with (fold / "history.csv").open() as stream:
+            pretrain, joint = csv.DictReader(stream)
+        self.assertEqual((pretrain["expected_reward"], pretrain["trial_cuts"]), ("", ""))
+        self.assertEqual(int(joint["trial_cuts"]), 5)
+        self.assertNotEqual(float(joint["expected_reward"]), 0.)
+        self.assertEqual((float(joint["sample_reward"]), float(joint["sample_cuts"])), (0., 0.))
+        self.assertEqual(float(joint["train_cut_rate"]), 1 / 3)
+        saved = torch.load(fold / "best.pt", weights_only=True)
+        self.assertEqual(saved["policy_objective"], "expected_immediate_reward")
+        self.assertEqual(yaml.safe_load((fold.parent / "config.yml").read_text())["policy"], self.default_policy)
 
     def test_doubled_reward_and_greedy_rates(self):
         self.config["policy"].update(mode="sequential", positive_reward_scale=2.)
@@ -180,6 +220,11 @@ class PolicyTrainingTests(unittest.TestCase):
         self.check_replay(BridgePolicy)
 
     def test_unified_policy_checkpoint_replays_same_cuts_and_predictions(self):
+        self.config["policy"] = self.default_policy
+        self.default_policy.pop("objective")
+        self.check_replay(UnifiedBridgePolicy)
+
+    def test_expected_reward_checkpoint_replays_same_cuts_and_predictions(self):
         self.config["policy"] = self.default_policy
         self.check_replay(UnifiedBridgePolicy)
 
