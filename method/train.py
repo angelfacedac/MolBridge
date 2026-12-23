@@ -18,6 +18,7 @@ import yaml
 
 from .cut_analysis import PredictorCuts, compare_cuts, record_pretraining
 from .data import make_loader, prepare_molecule_cache, read_pairs
+from .discounted_reward import discounted_reward_loss
 from .expected_reward import expected_reward_loss
 from .metrics import batch_loss, score_predictions, write_predictions
 from .model import MolBridge, assemble_pair
@@ -131,6 +132,14 @@ def train_expected_reward_epoch(model, policy, loader, optimizer, device, *, cli
     return reward_sum / n, cut_count / n, expected_sum / n, trial_count
 
 
+def update_predictor(model, pairs, labels, optimizer, clip_norm, policy, cuts):
+    optimizer.zero_grad(set_to_none=True)
+    scores = model(pairs) if policy is None else model(pairs, cuts.apply(policy, pairs))
+    loss = batch_loss(scores, labels)
+    update_weights(model, optimizer, loss, clip_norm)
+    return loss.item() * len(labels)
+
+
 def train_epoch(model, loader, optimizer, device, *, clip_norm, policy=None, cuts=None):
     model.train()
     if policy is not None:
@@ -140,13 +149,36 @@ def train_epoch(model, loader, optimizer, device, *, clip_norm, policy=None, cut
         policy.zero_grad(set_to_none=True)
     total_loss = 0.0
     for pairs, labels in loader:
-        pairs, labels = pairs.to(device), labels.to(device)
-        optimizer.zero_grad(set_to_none=True)
-        scores = model(pairs) if policy is None else model(pairs, cuts.apply(policy, pairs))
-        loss = batch_loss(scores, labels)
-        update_weights(model, optimizer, loss, clip_norm)
-        total_loss += loss.item() * len(labels)
+        total_loss += update_predictor(model, pairs.to(device), labels.to(device), optimizer, clip_norm, policy, cuts)
     return total_loss / len(loader.dataset)
+
+
+def train_discounted_epoch(model, policy, loader, optimizer, policy_optimizer, device, *,
+                           clip_norm, discount, predictor_cuts):
+    """OPT-004/9：每个 batch 独立采样两次，先更新预测器，再更新策略。"""
+    total_loss = reward_sum = return_sum = 0.0
+    cut_count = 0
+    for pairs, labels in loader:
+        pairs, labels = pairs.to(device), labels.to(device)
+        model.train()
+        policy.eval()
+        policy_optimizer.zero_grad(set_to_none=True)
+        # PredictorCuts 在 no_grad 下采样，只用最终图训练预测器。
+        total_loss += update_predictor(model, pairs, labels, optimizer, clip_norm, policy, predictor_cuts)
+
+        if pairs.bridges.size(1) == 0:
+            continue  # 整批都没有可选动作，仍保留上面的预测器更新。
+        model.eval()
+        model.zero_grad(set_to_none=True)
+        policy.train()
+        # 用刚更新的同一份预测器权重给完整图和重新采样的路径评分。
+        loss, reward, cuts, returns = discounted_reward_loss(model, policy, pairs, labels, discount)
+        update_weights(policy, policy_optimizer, loss, clip_norm)
+        reward_sum += reward.sum().item()
+        cut_count += cuts.sum().item()
+        return_sum += returns.sum().item()
+    n = len(loader.dataset)
+    return total_loss / n, reward_sum / n, cut_count / n, return_sum / n
 
 
 @torch.inference_mode()
@@ -253,8 +285,9 @@ def train_fold(config, dataset, fold, data_root, directory, device):
     sequential = strategy is not None and not two_stage
     objective = strategy.get("objective", "reinforce") if strategy else None
     all_actions = objective == "expected_immediate_reward"
+    discounted = objective == "discounted_reinforce"
     sample_for_predictor = sequential and strategy.get("sample_for_predictor", False)
-    # 每折只创建一次，第二遍采样不消耗 Dropout 和数据打乱的随机数。
+    # 每折只创建一次，给预测器采样不消耗 Dropout 和数据打乱的随机数。
     predictor_rng = None
     if sample_for_predictor:
         predictor_rng = torch.Generator(device=device).manual_seed(settings["seed"] + 1)
@@ -274,11 +307,13 @@ def train_fold(config, dataset, fold, data_root, directory, device):
             columns.extend(["train_cut_rate", "val_stop_rate"])
         if all_actions:
             columns.extend(["expected_reward", "trial_cuts"])
+        if discounted:
+            columns.append("sample_return")
         writer.writerow(columns)
         for epoch in range(1, settings["epochs"] + 1):
             soft = two_stage and epoch <= pretrain
             lr = policy_lr = loss = reward = cuts = train_cut_rate = None
-            expected_reward = trial_cuts = None
+            expected_reward = trial_cuts = sample_return = None
             if not two_stage or soft:
                 lr = set_learning_rate(optimizer, epoch, settings["lr"],
                                        pretrain if soft else settings["epochs"], settings["warmup_epochs"])
@@ -308,7 +343,14 @@ def train_fold(config, dataset, fold, data_root, directory, device):
             else:
                 policy_lr = set_learning_rate(policy_optimizer, epoch - pretrain, strategy["lr"],
                                               settings["epochs"] - pretrain, settings["warmup_epochs"])
-                if all_actions:
+                if sequential:
+                    predictor_cuts = PredictorCuts(device, generator=predictor_rng)
+                if discounted:
+                    loss, reward, cuts, sample_return = train_discounted_epoch(
+                        model, policy, train_loader, optimizer, policy_optimizer, device,
+                        clip_norm=settings["clip_norm"], discount=strategy["discount"], predictor_cuts=predictor_cuts,
+                    )
+                elif all_actions:
                     reward, cuts, expected_reward, trial_cuts = train_expected_reward_epoch(
                         model, policy, train_loader, policy_optimizer, device, clip_norm=settings["clip_norm"],
                     )
@@ -318,9 +360,9 @@ def train_fold(config, dataset, fold, data_root, directory, device):
                         positive_reward_scale=strategy.get("positive_reward_scale", 1.0),
                     )
                 if sequential:
-                    predictor_cuts = PredictorCuts(device, generator=predictor_rng)
-                    loss = train_epoch(model, train_loader, optimizer, device, clip_norm=settings["clip_norm"],
-                                       policy=policy, cuts=predictor_cuts)
+                    if not discounted:
+                        loss = train_epoch(model, train_loader, optimizer, device, clip_norm=settings["clip_norm"],
+                                           policy=policy, cuts=predictor_cuts)
                     train_cut_rate = predictor_cuts.cut_pairs.item() / len(train_loader.dataset)
             metrics, _, _ = evaluate(model, valid_loader, device, policy=policy, soft=soft)
             extra = [policy_lr, reward, cuts] if strategy else []
@@ -328,6 +370,8 @@ def train_fold(config, dataset, fold, data_root, directory, device):
                 extra.extend([train_cut_rate, metrics.get("immediate_stop_rate_if_eligible")])
             if all_actions:
                 extra.extend([expected_reward, trial_cuts])
+            if discounted:
+                extra.append(sample_return)
             if not all(math.isfinite(value) for value in [loss, *metrics.values(), *extra] if value is not None):
                 raise FloatingPointError("训练或验证指标出现非有限值。")
             score = metrics["macro_f1"]
@@ -405,10 +449,14 @@ def train(config, dataset, folds, data_root, output_root, device):
         if sample_for_predictor and mode != "unified_softmax":
             raise ValueError("sample_for_predictor 仅用于 unified_softmax 策略")
         objective = strategy.get("objective", "reinforce")
-        if objective not in ("reinforce", "expected_immediate_reward"):
-            raise ValueError("policy.objective 可选 reinforce 或 expected_immediate_reward")
-        if objective == "expected_immediate_reward" and not sample_for_predictor:
-            raise ValueError("expected_immediate_reward 要求 unified_softmax 且 sample_for_predictor 为 true")
+        if objective not in ("reinforce", "expected_immediate_reward", "discounted_reinforce"):
+            raise ValueError("policy.objective 可选 reinforce、expected_immediate_reward 或 discounted_reinforce")
+        if objective != "reinforce" and not sample_for_predictor:
+            raise ValueError(f"policy.objective={objective} 要求 unified_softmax 且 sample_for_predictor 为 true")
+        if objective == "discounted_reinforce":
+            discount = strategy.get("discount")
+            if type(discount) not in (int, float) or not 0 <= discount <= 1:
+                raise ValueError("policy.discount 必须是 0 到 1 之间的数")
         scale = strategy.get("positive_reward_scale", 1.0)
         if type(scale) not in (int, float) or not math.isfinite(scale) or scale <= 0:
             raise ValueError("positive_reward_scale 必须为有限正数")

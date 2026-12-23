@@ -1,5 +1,6 @@
 """药对条件下的桥边打分，以及逐步切分和单桥切分两种策略。"""
 
+from collections.abc import Iterator
 from typing import NamedTuple
 
 import torch
@@ -14,6 +15,13 @@ class Rollout(NamedTuple):
     graph: PairGraph
     removed: Tensor    # [药对数, 候选数]，与 batch.bridges 一一对应。
     log_prob: Tensor   # 每个药对整条路径的对数概率，含主动停止。
+
+
+class PolicyStep(NamedTuple):
+    graph: PairGraph   # 本步执行后的图。
+    removed: Tensor    # 截至本步累计删除的桥边。
+    log_prob: Tensor   # 仅本步动作的对数概率。
+    active: Tensor     # 本步做了决策的药对，包括主动 STOP，不含此前已结束的行。
 
 
 def cut_bridges(graph: PairGraph, bridges: Tensor, removed: Tensor) -> PairGraph:
@@ -92,13 +100,12 @@ class BridgePolicy(BridgeScorer):
         cut_log_prob = F.logsigmoid(-stop_logits) + edge_log_prob.gather(1, choice).squeeze(1)
         return stop, choice, torch.where(stop, F.logsigmoid(stop_logits), cut_log_prob)
 
-    def forward(self, batch: DrugPairBatch, graph: PairGraph, *, sample: bool = False,
-                generator: torch.Generator | None = None) -> Rollout:
-        """按给定方式从完整图开始决策，每次切分后重新打分。默认贪心。"""
+    def steps(self, batch: DrugPairBatch, graph: PairGraph, *, sample: bool,
+              generator: torch.Generator | None = None) -> Iterator[PolicyStep]:
+        """训练和推理共用同一套动作规则，逐步返回切分结果供 /9 评分。"""
         valid = batch.bridges[:, :, 0] >= 0
         removed = torch.zeros_like(valid)
         active = valid.any(dim=1)
-        log_prob = graph.features.new_zeros(len(active))
         current = graph
         for step in range(min(self.max_cuts, valid.size(1))):
             if not active.any():
@@ -108,16 +115,25 @@ class BridgePolicy(BridgeScorer):
             stop, choice, action_log_prob = self.choose_action(stop_logits, edge_logits, active, sample, generator)
 
             # 主动停止计入路径概率。无桥可删或达到上限属于强制结束，无额外动作。
-            log_prob = log_prob + torch.where(active, action_log_prob, 0.0)
             take = active & ~stop
             removed = removed | torch.zeros_like(removed).scatter_(1, choice, take[:, None])
             current = cut_bridges(graph, batch.bridges, removed)
+            yield PolicyStep(current, removed, torch.where(active, action_log_prob, 0.0), active)
             active = take & (valid & ~removed).any(dim=1)
-        return Rollout(current, removed, log_prob)
+
+    def forward(self, batch: DrugPairBatch, graph: PairGraph, *, sample: bool = False,
+                generator: torch.Generator | None = None) -> Rollout:
+        """只需要最终图时，累计整条路径的对数概率。默认贪心。"""
+        removed = torch.zeros_like(batch.bridges[:, :, 0], dtype=torch.bool)
+        log_prob = graph.features.new_zeros(len(removed))
+        for step in self.steps(batch, graph, sample=sample, generator=generator):
+            graph, removed = step.graph, step.removed
+            log_prob = log_prob + step.log_prob
+        return Rollout(graph, removed, log_prob)
 
 
 class UnifiedBridgePolicy(BridgePolicy):
-    """OPT-004/5～7：STOP 与两侧剩余桥边共享一个动作分布。"""
+    """OPT-004/5 起，STOP 与两侧剩余桥边共享一个动作分布。"""
 
     @staticmethod
     def action_logits(stop_logits: Tensor, edge_logits: Tensor) -> Tensor:

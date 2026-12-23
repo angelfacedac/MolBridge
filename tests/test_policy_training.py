@@ -46,7 +46,8 @@ class PolicyTrainingTests(unittest.TestCase):
         cfg = self.config
         cfg["training"].update(epochs=3, warmup_epochs=1, batch_size=2)
         cfg["model"].update(hidden_dim=8, ffn_dim=16, classifier_dim=8)
-        cfg["policy"]["pretrain_epochs"] = 1
+        if cfg["policy"]["pretrain_epochs"]:
+            cfg["policy"]["pretrain_epochs"] = 1
         cfg["policy"]["model"].update(hidden_dim=8, ffn_dim=16)
 
     def test_invalid_sequential_settings(self):
@@ -67,8 +68,8 @@ class PolicyTrainingTests(unittest.TestCase):
 
     def test_unified_policy_defaults_and_unscaled_reward(self):
         self.assertEqual(self.default_policy, {
-            "mode": "unified_softmax", "pretrain_epochs": 20, "lr": 0.002, "positive_reward_scale": 1.0,
-            "sample_for_predictor": True, "objective": "expected_immediate_reward",
+            "mode": "unified_softmax", "pretrain_epochs": 0, "lr": 0.002, "positive_reward_scale": 1.0,
+            "sample_for_predictor": True, "objective": "discounted_reinforce", "discount": 0.9,
             "model": {"max_cuts": 4, "hidden_dim": 64, "ffn_dim": 256, "num_layers": 2},
         })
         self.config["policy"] = self.default_policy
@@ -76,16 +77,35 @@ class PolicyTrainingTests(unittest.TestCase):
                 ValueError, "positive_reward_scale"):
             self.run_training()
         # /5 归档配置没有这两个字段，第一遍使用 REINFORCE，第二遍仍贪心。
-        self.config["policy"].pop("objective")
+        self.use_archived_policy("reinforce")
         self.config["policy"].pop("sample_for_predictor")
         self.check_greedy_rates(1.)
+
+    def use_archived_policy(self, objective):
+        policy = self.default_policy
+        policy.pop("discount")
+        policy["pretrain_epochs"] = 20
+        if objective == "reinforce":
+            policy.pop("objective")
+        else:
+            policy["objective"] = objective
+        self.config["policy"] = policy
 
     def test_invalid_objective_settings(self):
         self.config["policy"] = self.default_policy
         for settings in [{"objective": "unknown"}, {"sample_for_predictor": False},
+                         {"objective": "expected_immediate_reward", "sample_for_predictor": False},
                          {"mode": "sequential", "sample_for_predictor": False}]:
             with self.subTest(settings=settings), patch.dict(self.default_policy, settings), \
                     self.assertRaisesRegex(ValueError, "objective|expected_immediate_reward"):
+                self.run_training()
+        self.assertFalse((self.root / "runs").exists())
+
+    def test_invalid_discount_before_creating_run(self):
+        self.config["policy"] = self.default_policy
+        for discount in (-0.1, 1.1, float("nan"), "0.9", None, True):
+            with self.subTest(discount=discount), patch.dict(self.default_policy, discount=discount), \
+                    self.assertRaisesRegex(ValueError, "discount"):
                 self.run_training()
         self.assertFalse((self.root / "runs").exists())
 
@@ -99,8 +119,7 @@ class PolicyTrainingTests(unittest.TestCase):
         self.assertFalse((self.root / "runs").exists())
 
     def test_two_independent_passes_then_greedy_validation_and_test(self):
-        self.config["policy"] = self.default_policy
-        self.default_policy.pop("objective")  # /6 归档配置
+        self.use_archived_policy("reinforce")
         self.use_tiny_config()
         self.config["training"].update(batch_size=3, epochs=2, warmup_epochs=0)
         original = UnifiedBridgePolicy.forward
@@ -135,7 +154,7 @@ class PolicyTrainingTests(unittest.TestCase):
         self.assertTrue(torch.load(fold / "best.pt", weights_only=True)["sample_for_predictor"])
 
     def test_all_actions_only_in_first_pass_and_log_distinct_counts(self):
-        self.config["policy"] = self.default_policy
+        self.use_archived_policy("expected_immediate_reward")
         self.use_tiny_config()
         self.config["training"].update(batch_size=3, epochs=2, warmup_epochs=0)
 
@@ -220,13 +239,25 @@ class PolicyTrainingTests(unittest.TestCase):
         self.check_replay(BridgePolicy)
 
     def test_unified_policy_checkpoint_replays_same_cuts_and_predictions(self):
-        self.config["policy"] = self.default_policy
-        self.default_policy.pop("objective")
+        self.use_archived_policy("reinforce")
         self.check_replay(UnifiedBridgePolicy)
 
     def test_expected_reward_checkpoint_replays_same_cuts_and_predictions(self):
+        self.use_archived_policy("expected_immediate_reward")
+        self.check_replay(UnifiedBridgePolicy)
+
+    def test_discounted_checkpoint_selects_first_epoch_and_replays(self):
         self.config["policy"] = self.default_policy
         self.check_replay(UnifiedBridgePolicy)
+        fold, = (self.root / "runs").glob("*/fold-0")
+        saved = torch.load(fold / "best.pt", weights_only=True)
+        self.assertEqual(saved["policy_objective"], "discounted_reinforce")
+        self.assertEqual(yaml.safe_load((fold.parent / "config.yml").read_text())["policy"], self.default_policy)
+        with (fold / "history.csv").open() as stream:
+            for row in csv.DictReader(stream):
+                self.assertNotIn("trial_cuts", row)
+                for column in ("sample_return", "sample_reward", "sample_cuts", "train_cut_rate", "val_stop_rate"):
+                    self.assertNotEqual(row[column], "")
 
     def test_lr_search_only_reports_validation_and_saves_both_networks(self):
         self.config.update(policy=self.default_policy, validation_only=True)
@@ -266,14 +297,15 @@ class PolicyTrainingTests(unittest.TestCase):
             torch.save(saved, fold / "best.pt")
         else:
             self.assertEqual(saved["policy_mode"], "unified_softmax")
-        self.assertIsNone(snapshots[0][1])
-        self.assertEqual(saved["epoch"], 2)
-        torch.testing.assert_close(saved["weights"], snapshots[1][0], atol=0, rtol=0)
-        torch.testing.assert_close(saved["policy_weights"], snapshots[1][1], atol=0, rtol=0)
+        pretrain = cfg["policy"]["pretrain_epochs"]
+        self.assertEqual(snapshots[0][1] is None, bool(pretrain))
+        self.assertEqual(saved["epoch"], pretrain + 1)
+        torch.testing.assert_close(saved["weights"], snapshots[pretrain][0], atol=0, rtol=0)
+        torch.testing.assert_close(saved["policy_weights"], snapshots[pretrain][1], atol=0, rtol=0)
         with (fold / "history.csv").open() as stream:
             history = list(csv.DictReader(stream))
         lr = str(cfg["policy"]["lr"])
-        self.assertEqual([row["policy_lr"] for row in history], ["", lr, lr])
+        self.assertEqual([row["policy_lr"] for row in history], ["", lr, lr] if pretrain else [lr, lr, "0.0"])
         report = json.loads((fold / "test_controls.json").read_text())
         self.assertEqual(report["policy"], json.loads((fold / "metrics.json").read_text())["scores"]["test"])
         self.assertEqual(report["full"].keys(), report["policy"].keys())
