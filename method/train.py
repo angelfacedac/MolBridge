@@ -21,7 +21,7 @@ from .data import make_loader, prepare_molecule_cache, read_pairs
 from .discounted_reward import discounted_reward_loss
 from .expected_reward import expected_reward_loss
 from .fixed_cuts import fixed_loader, greedy_masks
-from .isolated_reward import drug_groups, exclude_group, grouped_loader, isolated_path
+from .isolated_reward import drug_groups, exclude_group, grouped_loader, isolated_path, reward_ids
 from .metrics import batch_loss, score_predictions, write_predictions
 from .model import MolBridge, assemble_pair
 from .policy import BridgePolicy, SingleBridgePolicy, UnifiedBridgePolicy
@@ -329,15 +329,16 @@ def prepare_fixed_policy(config, dataset, fold, records, cache, directory, devic
     count = strategy["reward_groups"]
     groups = drug_groups(records["train"], records["val"], settings["seed"], count)
     write_json(directory / "drug_groups.json", groups)
-    judges = []
+    judges, seen_labels = [], []
     for k in range(count):
         subset = {key: exclude_group(records[key], groups, k) for key in ("train", "val")}
         if not subset["train"] or not subset["val"]:
             raise ValueError(f"排除药物组 {k} 后训练集或验证集为空")
         dest = directory / f"reward-{k}"
         dest.mkdir()
-        # 隔离药物可能使稀有类别在该组训练集中消失。仅记录，不改变奖励或筛掉药对。
-        missing = {r.label for r in records["train"]} - {r.label for r in subset["train"]}
+        # 只用该预测器实际训练过的类别决定两侧奖励是否有效。
+        seen_labels.append({r.label for r in subset["train"]})
+        missing = set(range(config["datasets"][dataset]["num_classes"])) - seen_labels[k]
         write_json(dest / "split_info.json", {
             "excluded_group": k, "train": len(subset["train"]), "val": len(subset["val"]),
             "missing_train_labels": sorted(missing),
@@ -351,8 +352,15 @@ def prepare_fixed_policy(config, dataset, fold, records, cache, directory, devic
         judge.load_state_dict(saved["weights"])
         judges.append(judge.to(device).requires_grad_(False).eval())
 
-    loaders = {key: grouped_loader(records[key], cache, settings, groups, shuffle=(key == "train"))
-               for key in ("train", "val")}
+    loaders, mask_stats = {}, {}
+    for key in ("train", "val"):
+        ids = reward_ids(records[key], groups, seen_labels)
+        mask_stats[key] = {
+            "masked_sides": sum(pair.count(-1) for pair in ids),
+            "both_masked_pairs": ids.count((-1, -1)),
+        }
+        loaders[key] = grouped_loader(records[key], cache, settings, ids, shuffle=(key == "train"))
+    write_json(directory / "reward_mask.json", mask_stats)
     return fit_isolated_policy(config, judges, loaders, directory, device)
 
 

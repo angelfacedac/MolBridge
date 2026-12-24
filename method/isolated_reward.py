@@ -9,6 +9,7 @@ from .data import DrugPairDataset, collate_pairs
 from .discounted_reward import discounted_loss
 from .metrics import batch_loss
 from .model import PairGraph, assemble_pair
+from .reward_groups import optimize_groups
 
 
 def drug_groups(train, val, seed, count):
@@ -18,7 +19,7 @@ def drug_groups(train, val, seed, count):
     if len(drugs) < count:
         raise ValueError("训练药物数不能小于奖励预测器的组数")
     rng.shuffle(drugs)
-    groups = {drug: i % count for i, drug in enumerate(drugs)}
+    groups = optimize_groups(train, drugs, count)
     for drug in sorted({s for row in val for s in row[:2]} - groups.keys()):
         groups[drug] = rng.randrange(count)
     return groups
@@ -34,9 +35,17 @@ def _collate_groups(samples):
     return *collate_pairs(molecules), torch.tensor(group_ids)
 
 
-def grouped_loader(records, cache, settings, groups, *, shuffle=False):
-    # 两侧的组号与样本一起打乱，组号仅供评分，不作为策略输入。
-    ids = [(groups[a], groups[b]) for a, b, _ in records]
+def reward_ids(records, groups, seen_labels):
+    """用 -1 屏蔽未见过目标类别的那一侧。保留药对和另一侧的原始收益。"""
+    def judge(drug, label):
+        k = groups[drug]
+        return k if label in seen_labels[k] else -1
+
+    return [(judge(a, y), judge(b, y)) for a, b, y in records]
+
+
+def grouped_loader(records, cache, settings, ids, *, shuffle=False):
+    # 掩码后的预测器编号随样本一起打乱，仅供评分，不作为策略输入。
     dataset = StackDataset(DrugPairDataset(records, cache), ids)
     return DataLoader(dataset, batch_size=settings["batch_size"], shuffle=shuffle,
                       num_workers=settings["num_workers"], collate_fn=_collate_groups)
@@ -49,7 +58,7 @@ class SideRewards:
     def __init__(self, judges, groups, pairs, full, labels):
         self.parts = []
         self.batch_size = len(labels)
-        # groups 留在 CPU。每个药对出现两次，即使两侧同组也分别评分。
+        # -1 不匹配任何预测器，该侧收益保持为零。同组的两侧也各自评分。
         for group, judge in enumerate(judges):
             rows, sides = (groups == group).nonzero(as_tuple=True)
             if not len(rows):

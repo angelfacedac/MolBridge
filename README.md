@@ -38,7 +38,8 @@ MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 C
 | 桥边打分、软删边与硬删边 | [policy.py](method/policy.py) |
 | 分块试删与逐步期望收益 | [expected_reward.py](method/expected_reward.py) |
 | 采样路径的逐步评分与折扣累计收益 | [discounted_reward.py](method/discounted_reward.py) |
-| /10 分组及单侧奖励 | [isolated_reward.py](method/isolated_reward.py) |
+| /10 药物分组优化 | [reward_groups.py](method/reward_groups.py) |
+| /10 单侧奖励与掩码 | [isolated_reward.py](method/isolated_reward.py) |
 | /10 缓存贪心切法与固定输入 | [fixed_cuts.py](method/fixed_cuts.py) |
 | 推理对照与切分统计 | [cut_analysis.py](method/cut_analysis.py) |
 | 训练、选模与重评 | [train.py](method/train.py) |
@@ -69,8 +70,21 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt --device cpu
 
 用 `python main.py --dataset Deng --fold 0` 运行第 0 折。按 CSV 中的 SMILES 标识药物，保留输入顺序。每个网络独立初始化，默认各训练 200 轮，使用 C24 的 seed 42、batch size 512、AdamW、5 轮预热和余弦衰减。预测器和策略的峰值学习率分别由 `training.lr` 和 `policy.lr` 控制。
 
-1. **训练奖励预测器。** 将排好序的训练药物用固定种子打乱，轮流分到 5 组（0～4）。验证集独有药物另行分组。训练和验证第 k 个预测器时，排除任一侧属于第 k 组的药对。各自按验证 Macro-F1 选权重并冻结。分组见 `drug_groups.json`，各组的训练曲线、权重和分组后缺失的类别见 `reward-k/`。
-2. **只训练策略。** 对药对 A、B，策略同时看到两侧当前切法。评价 A 时，只把 A 的切分图和 B 的完整图交给没有见过 A 的预测器，计算完整图与单侧切分图的交叉熵之差。评价 B 时同理。两项相加得到每步奖励，沿用 /9 的折扣累计收益。训练采样，验证贪心，按验证集平均最终收益 `val_reward` 选出 `policy.pt`，同分保留首次。`policy_history.csv` 同时记录采样与验证时的删边数和删边率。
+1. **训练奖励预测器。** 先按固定种子打乱训练药物，轮流分到 5 组。再交换不同组的药物，保持组大小不变。仅用训练集依次最小化四项指标，上一项相同时才比较下一项。选择改善最大的一次交换，直到没有单次交换能继续改善。验证集独有药物在分组完成后另行分配。
+
+   | 优先级 | 比较指标 |
+   |---|---|
+   | 1 | 各预测器缺失的训练类别数之和 |
+   | 2 | 两侧预测器都没见过目标类别的训练药对数 |
+   | 3 | 没见过目标类别的评分侧数，每个药对分别计左右两侧 |
+   | 4 | 各预测器保留的训练样本数的最大值与最小值之差 |
+
+   训练和验证第 k 个预测器时，排除任一侧属于第 k 组的药对。各自按验证 Macro-F1 选权重并冻结。分组见 `drug_groups.json`，各组的训练曲线、权重和缺失类别见 `reward-k/`。
+
+2. **只训练策略。** 策略看到药对两侧当前的切法。评价 A 时，把 A 的切分图和 B 的完整图交给没见过 A 的预测器，计算完整图与单侧切分图的交叉熵之差。评价 B 时同理。若某侧预测器训练时没见过目标类别，只将该侧收益置零。两侧收益直接相加，沿用 /9 的折扣累计收益。训练和验证均按各预测器的训练标签生成掩码，屏蔽侧数和双侧屏蔽药对数见 `reward_mask.json`。掩码不参与动作选择。
+
+   训练采样，验证贪心，按验证集平均最终收益 `val_reward` 选出 `policy.pt`，同分保留首次。`policy_history.csv` 同时记录采样与验证时的删边数和删边率。
+
 3. **固定切法，训练最终预测器。** 用入选策略贪心生成各划分的切法，`fixed_cuts.pt` 的布尔掩码按 CSV 原行序、左药后右药的桥边顺序保存。训练时切法随药对一起打乱，预测器从头训练，按验证 Macro-F1 选模。`best.pt` 同时保存预测器和策略权重，单独重评时无需 5 个奖励预测器。
 
 `validation_only: true` 时只缓存训练和验证切法，选定配置后通过 `--evaluate` 生成测试切法并做完整图、策略切分和 10 次等量随机切分对照。

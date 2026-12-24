@@ -15,7 +15,7 @@ import yaml
 
 from method.data import DrugPair, collate_pairs, make_loader, molecule_graph
 from method.fixed_cuts import fixed_loader, greedy_masks
-from method.isolated_reward import SideRewards, drug_groups, exclude_group, grouped_loader, isolated_path
+from method.isolated_reward import SideRewards, drug_groups, exclude_group, grouped_loader, isolated_path, reward_ids
 from method.metrics import batch_loss
 from method.model import MolBridge, assemble_pair
 from method.policy import UnifiedBridgePolicy, cut_bridges
@@ -50,8 +50,55 @@ class IsolatedRewardTests(unittest.TestCase):
                 self.assertEqual(exclude_group(rows, groups, k),
                                  [r for r in rows if k not in (groups[r[0]], groups[r[1]])])
         rows = [r._replace(label=i) for i, r in enumerate(self.records)]
-        for _, indices, ids in grouped_loader(rows, self.cache, self.settings, groups, shuffle=True):
-            self.assertEqual(ids.tolist(), [[groups[rows[i][0]], groups[rows[i][1]]] for i in indices])
+        expected = reward_ids(rows, groups, [{0, 2}, {1}, {0, 1, 2}])
+        for _, indices, ids in grouped_loader(rows, self.cache, self.settings, expected, shuffle=True):
+            self.assertEqual(ids.tolist(), [list(expected[i]) for i in indices])
+
+    def test_mask_only_changes_the_unseen_side(self):
+        groups = {"CCC": 0, "CO": 1, "CC": 1, "N": 0, "C1CC1": 0}
+        ids = reward_ids(self.records, groups, [{1}, {0}])
+        self.assertEqual(ids, [(-1, 1), (-1, 0), (-1, -1), (0, 0)])
+        full = assemble_pair(self.pairs)
+        cut = cut_bridges(full, self.pairs.bridges, self.pairs.bridges[:, :, 0] >= 0)
+        original = torch.tensor([[groups[a], groups[b]] for a, b, _ in self.records])
+        baseline = SideRewards(self.judges, original, self.pairs, full, self.labels)(cut)
+        actual = SideRewards(self.judges, torch.tensor(ids), self.pairs, full, self.labels)(cut)
+        self.assertTrue((baseline[0] != 0).all())
+        torch.testing.assert_close(actual, baseline.masked_fill(torch.tensor(ids) < 0, 0))
+        # 验证集独有的标签不能让任何预测器获得评分资格。
+        unseen = reward_ids([DrugPair("CO", "N", 9)], groups, [{1}, {0}])
+        self.assertEqual(unseen, [(-1, -1)])
+
+    def test_masked_sampled_path_keeps_other_side_credit(self):
+        # 先切无效的左侧，再切有效的右侧。最后 STOP 延续有效侧收益。
+        ids = torch.full_like(self.groups, -1)
+        ids[0, 1] = 1
+        draws = [torch.tensor(t).view(-1, 1) for t in [[1, 1, 0, 0], [3, 0, 0, 0], [0, 0, 0, 0]]]
+        with patch("torch.multinomial", side_effect=draws):
+            loss, rewards, cuts, returns = isolated_path(
+                self.policy, self.judges, self.pairs, self.labels, ids, sample=True, discount=0.9)
+        full = assemble_pair(self.pairs)
+        mask = torch.zeros_like(self.pairs.bridges[:, :, 0], dtype=torch.bool)
+        mask[0, 2] = True
+        after = cut_bridges(full, self.pairs.bridges, mask)
+        right = SideRewards(self.judges, self.groups, self.pairs, full, self.labels)(after)[0, 1]
+        self.assertNotEqual(float(right), 0)
+        self.assertEqual(cuts.tolist(), [2, 1, 0, 0])
+        torch.testing.assert_close(rewards, torch.tensor([right, 0., 0., 0.]))
+        torch.testing.assert_close(returns, (0.9 + 0.81) * rewards)
+        loss.backward()
+        self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0 for p in self.policy.parameters()))
+
+    def test_fully_masked_batch_has_zero_reward_and_gradient(self):
+        ids = torch.full_like(self.groups, -1)
+        with patch.object(self.judges[0], "predict_graph", side_effect=AssertionError), \
+                patch.object(self.judges[1], "predict_graph", side_effect=AssertionError):
+            loss, rewards, _, returns = isolated_path(
+                self.policy, self.judges, self.pairs, self.labels, ids, sample=True, discount=0.9)
+        self.assertEqual(float(loss.detach()), 0)
+        self.assertEqual(rewards.abs().sum() + returns.abs().sum(), 0)
+        loss.backward()
+        self.assertTrue(all(p.grad is None or p.grad.abs().sum() == 0 for p in self.policy.parameters()))
 
     def test_side_rewards_match_individual_one_sided_graphs(self):
         batch = self.pairs
@@ -176,9 +223,15 @@ class ThreeStageTests(unittest.TestCase):
             fold = self.run_training()
         self.assertEqual(generate.call_count, 3)
         groups = json.loads((fold / "drug_groups.json").read_text())
+        stats = json.loads((fold / "reward_mask.json").read_text())
+        labels = [{r.label for r in seen[2 * k]} for k in range(5)]
+        for name in ("train", "val"):
+            masked = [sum(y not in labels[groups[d]] for d in (a, b)) for a, b, y in self.rows[name]]
+            self.assertEqual(stats[name], {"masked_sides": sum(masked), "both_masked_pairs": masked.count(2)})
         for k in range(5):
             self.assertEqual(seen[k * 2], exclude_group(self.rows["train"], groups, k))
             subset = json.loads((fold / f"reward-{k}/split_info.json").read_text())
+            self.assertEqual(subset["missing_train_labels"], sorted({0, 1, 2} - labels[k]))
             self.assertEqual(subset["val"], len(exclude_group(self.rows["val"], groups, k)))
             self.assertTrue((fold / f"reward-{k}/best.pt").is_file())
         self.assertEqual(len(initial), 12)
