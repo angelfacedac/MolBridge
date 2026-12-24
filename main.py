@@ -17,7 +17,9 @@ def main():
     parser.add_argument("--fold", nargs="+", type=int, help="只训练指定折，如 --fold 0 1")
     parser.add_argument("--device", help="auto、cpu 或 cuda:0")
     parser.add_argument("--evaluate", type=Path, metavar="BEST_PT", help="从权重重算测试指标")
-    parser.add_argument("--brics", action="store_true", help="/11 按 BRICS 切分，只训练预测器")
+    variant = parser.add_mutually_exclusive_group()
+    variant.add_argument("--brics", action="store_true", help="/11 按 BRICS 切分，只训练预测器")
+    variant.add_argument("--alternating-rloo", action="store_true", help="/14 每批交替训练，RLOO 比较两侧最终切法")
     parser.add_argument("--stages", nargs="+", type=int, help="/10 本次训练的阶段，如 2 3")
     parser.add_argument("--reward-groups", nargs="+", type=int, help="第一阶段要训练的组号，如 0")
     parser.add_argument("--reward-dir", type=Path, help="第一阶段共享输出目录或第二阶段输入目录")
@@ -27,11 +29,18 @@ def main():
     with config_path.open(encoding="utf-8") as stream:
         config = yaml.safe_load(stream)
 
+    if args.evaluate and (args.brics or args.alternating_rloo):
+        parser.error("重评会自动沿用权重中保存的切分方式，请去掉 --brics 或 --alternating-rloo。")
     if args.brics:
-        if args.evaluate:
-            parser.error("重评会自动沿用权重中保存的切分方式，请去掉 --brics。")
         config.update(brics=True, policy=None)
         config.pop("stages", None)
+    if args.alternating_rloo:
+        policy = config.get("policy")
+        if not policy:
+            parser.error("/14 需要先在配置中提供 policy 网络参数")
+        policy.update(mode="unified_softmax", objective="alternating_reinforce", estimator="rloo",
+                      sample_for_predictor=True, pretrain_epochs=0)
+        policy["model"]["max_cuts"] = None
 
     if any(v is not None for v in (args.stages, args.reward_groups, args.reward_dir, args.policy_checkpoint)):
         if args.evaluate or (config.get("policy") or {}).get("objective") != "isolated_reinforce":

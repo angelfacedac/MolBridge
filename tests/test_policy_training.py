@@ -14,6 +14,7 @@ from unittest.mock import patch
 import torch
 import yaml
 
+from main import main
 from method.cut_analysis import compare_cuts, describe_cuts
 from method.data import make_loader
 from method.policy import BridgePolicy, UnifiedBridgePolicy
@@ -263,6 +264,53 @@ class PolicyTrainingTests(unittest.TestCase):
                 self.assertNotIn("trial_cuts", row)
                 for column in ("sample_return", "sample_reward", "sample_cuts", "train_cut_rate", "val_stop_rate"):
                     self.assertNotEqual(row[column], "")
+
+    def test_alternating_rloo_cli_saves_resolved_settings_and_replays(self):
+        # 从默认 /10 切换。先只做验证，随后用已保存的配置训练并检查成对选模与独立重评。
+        self.config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yml").read_text())
+        self.use_tiny_config()
+        config_path = self.root / "input.yml"
+        self.config.update(validation_only=True, output_root="search")
+        config_path.write_text(yaml.safe_dump(self.config))
+        args = ["main.py", "--config", str(config_path), "--alternating-rloo", "--fold", "0", "--device", "cpu"]
+        with patch("sys.argv", args), patch("method.train.train_stages") as stages, \
+                patch("method.train.evaluate_checkpoint") as test, redirect_stdout(StringIO()):
+            main()
+        stages.assert_not_called()
+        test.assert_not_called()
+        fold, = (self.root / "search").glob("*/fold-0")
+        self.config = yaml.safe_load((fold.parent / "config.yml").read_text())
+        self.assertNotIn("stages", self.config)
+        policy = self.config["policy"]
+        self.assertNotIn("reward_groups", policy)
+        self.assertEqual((policy["objective"], policy["estimator"], policy["rloo_k"]),
+                         ("alternating_reinforce", "rloo", 16))
+        self.assertIsNone(policy["model"]["max_cuts"])
+        self.assertIsNone(policy["discount"])
+        self.assertTrue(policy["sample_for_predictor"])
+        self.assertEqual(policy["pretrain_epochs"], 0)
+        with (fold / "history.csv").open() as stream:
+            for row in csv.DictReader(stream):
+                self.assertNotIn("sample_return", row)
+                self.assertTrue(1 <= float(row["sample_unique_graphs"]) <= 16)
+                self.assertTrue(0 <= float(row["sample_advantage_rate"]) <= 1)
+                self.assertTrue(0 <= float(row["sample_cut_rate"]) <= 1)
+        self.config["validation_only"] = False
+        policy["rloo_k"] = 3
+        self.check_replay(UnifiedBridgePolicy)
+        fold, = (self.root / "runs").glob("*/fold-0")
+        saved = torch.load(fold / "best.pt", weights_only=True)
+        self.assertEqual((saved["policy_estimator"], saved["rloo_k"]), ("rloo", 3))
+
+    def test_invalid_alternating_rloo_settings_before_training(self):
+        policy = self.config["policy"] = self.default_policy
+        policy.update(objective="alternating_reinforce", estimator="rloo")
+        policy["model"]["max_cuts"] = None
+        for key, value in [("estimator", "discounted"), ("sample_for_predictor", False),
+                           ("pretrain_epochs", 1), ("rloo_k", 1), ("model", {"max_cuts": 4})]:
+            with self.subTest(key=key), patch.dict(policy, {key: value}), self.assertRaises(ValueError):
+                self.run_training()
+        self.assertFalse((self.root / "runs").exists())
 
     def test_lr_search_only_reports_validation_and_saves_both_networks(self):
         self.config.update(policy=self.default_policy, validation_only=True)

@@ -2,6 +2,21 @@
 
 MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 CSV 的列名为 `smile_1,smile_2,label`，标签从 0 开始。内置 Deng、Ryu 及 inductive 划分，数据位于根目录的 `data/`。
 
+## /14 每批交替训练，用 RLOO 比较两侧同时切分的结果
+
+```bash
+python main.py --alternating-rloo --dataset Deng --fold 0
+```
+
+两个网络从头训练，无预训练、药物分组和阶段权重。每个 batch 按以下顺序更新。
+
+1. 冻结策略。每个药对采样一条切分路径，用最终图的交叉熵更新 DDI 预测器。
+2. 冻结刚更新的预测器，关闭 Dropout。从完整图重新并行采样 K 条路径，不设删边上限。每条路径的奖励为完整图损失减去**两侧同时切分后**的损失。用该奖励减去同一药对其余 K−1 条的平均奖励，按 /13 的 RLOO 规则更新策略。
+
+验证和测试使用贪心切分。按验证 Macro-F1 选择同一轮的预测器和策略，保存到 `best.pt`。重评使用 `python main.py --evaluate runs/<运行目录>/fold-0/best.pt`。
+
+`--alternating-rloo` 设置 `policy.objective: alternating_reinforce`、`estimator: rloo`、统一 Softmax、训练预测器时采样、零预训练和 `max_cuts: null`。路径数和两套学习率取自 `policy.rloo_k`、`policy.lr`、`training.lr`。实际配置保存在运行目录，可直接复用。训练中 `history.csv` 的 `sample_*` 字段统计策略的 K 条路径，`train_cut_rate` 只统计预测器收到的单条路径。
+
 ## /13 同一药对并行采样，只用最终切分收益训练策略
 
 在项目根目录复制 `config.yml` 为 `opt13.yml`，在原有的 `policy` 下修改以下字段。保留 `objective: isolated_reinforce` 和其余模型参数。
@@ -101,7 +116,7 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt
 | 采样路径的逐步评分与折扣累计收益 | [discounted_reward.py](method/discounted_reward.py) |
 | /10 阶段配置与权重复用 | [stages.py](method/stages.py) |
 | /10 药物分组优化 | [reward_groups.py](method/reward_groups.py) |
-| /13 批量采样与 RLOO 更新 | [rloo.py](method/rloo.py) |
+| /13、/14 批量采样、最终图评分与 RLOO 更新 | [rloo.py](method/rloo.py) |
 | /10 单侧奖励与掩码 | [isolated_reward.py](method/isolated_reward.py) |
 | /10 缓存贪心切法与固定输入 | [fixed_cuts.py](method/fixed_cuts.py) |
 | 推理对照与切分统计 | [cut_analysis.py](method/cut_analysis.py) |
@@ -212,7 +227,7 @@ python main.py --evaluate runs/predictor-run/fold-0/best.pt
 | `sample_cuts` | 更新策略时，每个训练药对平均采样删除的桥边数 |
 | `expected_reward` | /7、/8 沿采样路径累加各步即时期望收益，再对训练集取均值 |
 | `trial_cuts` | /7、/8 每轮试删的候选桥边总次数，排除 STOP 和补位 |
-| `train_cut_rate` | 更新预测器时，实际切断至少一条桥边的药对占全部训练药对的比例。/5 按贪心结果统计，/6～/9 按采样结果统计 |
+| `train_cut_rate` | 更新预测器时，实际切断至少一条桥边的药对占全部训练药对的比例。/5 按贪心结果统计，/6～/9 和 /14 按采样结果统计 |
 | `val_stop_rate` | 有桥可删的验证药对中，第一步就停止的比例。无可选桥边时留空 |
 
 `test_controls.json` 用同一预测器比较完整图、策略切分和随机切分，记录相对完整图的错转对、对转错数量。测试集直接停止率见 `diagnostics.immediate_stop_rate_if_eligible`。逐药对的切分位置及分量大小见 `test_cuts.jsonl`。

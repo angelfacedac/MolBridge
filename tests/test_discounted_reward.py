@@ -13,7 +13,7 @@ from method.discounted_reward import discounted_reward_loss
 from method.metrics import batch_loss
 from method.model import MolBridge, assemble_pair
 from method.policy import UnifiedBridgePolicy
-from method.train import train_discounted_epoch
+from method.train import train_alternating_epoch
 
 
 def sample(a, b, label=0):
@@ -141,9 +141,9 @@ class DiscountedRewardTests(unittest.TestCase):
         optimizer.register_step_post_hook(predictor_step)
         policy_optimizer.register_step_post_hook(lambda *args: events.append("更新策略"))
         with patch("torch.multinomial", side_effect=draw):
-            _, _, count, _ = train_discounted_epoch(
+            _, _, count, _ = train_alternating_epoch(
                 self.model, self.policy, loader, optimizer, policy_optimizer, "cpu",
-                clip_norm=1., discount=0.9, predictor_cuts=cuts,
+                clip_norm=1., strategy={"discount": 0.9}, predictor_cuts=cuts,
             )
         self.assertEqual(events, ["预测", "更新预测器", "完整图评分", "切分图评分", "更新策略"] * 2
                          + ["预测", "更新预测器"])

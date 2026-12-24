@@ -20,13 +20,14 @@ model:
   pair_readout: concat  # 沿用 INV-001/OPT-000/4 的分侧求和与拼接。
 
 # 默认运行 /10。加 --brics 运行 /11，只用下方 training 参数训练预测器。
+# 加 --alternating-rloo 运行 /14，每批交替更新两个网络，忽略分组与阶段设置。
 # 单独复跑完整图基线时设为 policy: null，省略 --brics。
 policy:
   mode: unified_softmax  # STOP 和两侧剩余桥边一起做 Softmax。
   objective: isolated_reinforce  # 先训练奖励预测器，再单独学习策略，最后固定切法训练新预测器。
   reward_groups: 5  # 每组一个预测器，训练和选模都排除本组药物。
   estimator: discounted  # /13 改为 rloo，同时设 max_cuts: null 和策略 lr: 0.0005。
-  rloo_k: 16  # /13 每个药对并行采样的路径数，至少 2。验证和推理只贪心切分一次。
+  rloo_k: 16  # /13、/14 更新策略时每个药对并行采样的路径数，至少 2。
   discount: 0.9  # 仅用于折扣累计回报，RLOO 只比较最终图。
   sample_for_predictor: false  # 只有强化学习训练时采样。
   pretrain_epochs: 0  # 不做联合预训练。

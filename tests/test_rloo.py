@@ -1,17 +1,19 @@
-"""用逐药对、逐路径的直接计算核对 /13 的并行采样、最终奖励和梯度。"""
+"""用逐药对、逐路径的直接计算核对 /13、/14 的并行采样、最终奖励和梯度。"""
 
 import unittest
 from unittest.mock import patch
 
 import torch
+from torch.utils.data import DataLoader
 
+from method.cut_analysis import PredictorCuts
 from method.data import DrugPair, collate_pairs, molecule_graph
 from method.isolated_reward import SideRewards, grouped_loader
 from method.metrics import batch_loss
 from method.model import MolBridge, assemble_pair
 from method.policy import UnifiedBridgePolicy
-from method.rloo import greedy_batch, loo_advantage, rloo_batch, sample_paths
-from method.train import rloo_epoch
+from method.rloo import greedy_batch, joint_rewards, joint_rloo_batch, loo_advantage, rloo_batch, sample_paths
+from method.train import rloo_epoch, train_alternating_epoch
 
 
 class RlooTests(unittest.TestCase):
@@ -37,8 +39,8 @@ class RlooTests(unittest.TestCase):
         return [torch.tensor([[p[t]] for paths in self.paths for p in paths if t < len(p)])
                 for t in range(6)]
 
-    def reference_path(self, row, actions):
-        """每次只输入一个药对。手动切掉双向边，最后分别恢复对侧再评分。"""
+    def reference_path(self, row, actions, *, joint_model=None):
+        """逐条手动切掉双向边。/14 直接评分，/13 分别恢复对侧再评分。"""
         pair, target = collate_pairs([self.samples[row]])
         full = assemble_pair(pair)
         current = full
@@ -54,6 +56,10 @@ class RlooTests(unittest.TestCase):
                 bonds = current.bonds.clone()
                 bonds[0, i, j] = bonds[0, j, i] = 0
                 current = full._replace(bonds=bonds)
+        if joint_model is not None:
+            with torch.no_grad():
+                reward = batch_loss(joint_model(pair), target) - batch_loss(joint_model(pair, current), target)
+            return log_prob, reward
         reward = torch.tensor(0.)
         for side, group in enumerate(self.groups[row].tolist()):
             if group == -1:
@@ -109,6 +115,70 @@ class RlooTests(unittest.TestCase):
         expected = torch.tensor([[1.5, 0., -1.5], [-1.5, 0., 1.5], [0., 0., 0.]])
         torch.testing.assert_close(loo_advantage(rewards), expected, rtol=0, atol=0)
         torch.testing.assert_close(loo_advantage(torch.tensor([[2., 5.]])), torch.tensor([[-3., 3.]]))
+
+    def test_joint_rewards_and_policy_gradients_match_both_sides_cut_together(self):
+        model = self.judges[0].requires_grad_(True)
+        with patch("torch.multinomial", side_effect=self.draws()), \
+                patch("method.rloo.joint_rewards", wraps=joint_rewards) as score:
+            loss, stats = joint_rloo_batch(model, self.policy, self.pairs, self.labels, 4)
+        loss.backward()
+        self.assertTrue(all(p.grad is None for p in model.parameters()))
+        self.assertEqual(score.call_count, 1)
+        self.assertEqual(stats[3], 3 + 4 + 1 + 2)
+        expected, gains = [], []
+        for row, paths in enumerate(self.paths):
+            probs, rewards = zip(*(self.reference_path(row, path, joint_model=model) for path in paths))
+            gains.extend(rewards)
+            for i in range(4):
+                other = sum(rewards[:i] + rewards[i + 1:]) / 3
+                expected.append(-(rewards[i] - other) * probs[i])
+        reference = torch.stack(expected).mean()
+        torch.testing.assert_close(stats[0], torch.stack(gains).sum() / 4)
+        torch.testing.assert_close(loss, reference)
+        params = tuple(self.policy.parameters())
+        torch.testing.assert_close([p.grad for p in params], list(torch.autograd.grad(reference, params)),
+                                   rtol=1e-4, atol=1e-6)
+        self.assertTrue(any(p.grad.abs().sum() for p in params))
+
+    def test_alternating_predictor_then_fresh_joint_paths_and_no_bridge_batch(self):
+        model = self.judges[0].requires_grad_(True)
+        # 第一批左右各有一条桥。第二批无桥，只训练预测器。
+        loader = DataLoader(self.samples[1:3], batch_size=1, collate_fn=collate_pairs)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+        policy_optimizer = torch.optim.SGD(self.policy.parameters(), lr=0.01)
+        rng = torch.Generator().manual_seed(43)
+        cuts = PredictorCuts("cpu", generator=rng)
+        events = []
+        original = model.predict_graph
+
+        def predict(graph, split):
+            if model.training:
+                self.assertFalse(self.policy.training)
+                self.assertTrue(torch.is_grad_enabled())
+                self.assertTrue(all(p.grad is None for p in self.policy.parameters()))
+                events.append("预测")
+            else:
+                self.assertTrue(self.policy.training)
+                self.assertFalse(torch.is_grad_enabled())
+                self.assertTrue(all(p.grad is None for p in model.parameters()))
+                events.append("评分")
+            return original(graph, split)
+
+        optimizer.register_step_post_hook(lambda *args: events.append("更新预测器"))
+        policy_optimizer.register_step_post_hook(lambda *args: events.append("更新策略"))
+        # 训练预测器只切左边。训练策略重新采两条路径，一条立即 STOP，一条切掉两侧。
+        draws = [torch.tensor([[1]]), torch.tensor([[0]]), torch.tensor([[0], [2]]), torch.tensor([[1]])]
+        with patch("torch.multinomial", side_effect=draws) as draw, \
+                patch.object(model, "predict_graph", side_effect=predict) as calls:
+            _, _, count, rate, unique, *_ = train_alternating_epoch(
+                model, self.policy, loader, optimizer, policy_optimizer, "cpu", clip_norm=1.,
+                strategy={"estimator": "rloo", "rloo_k": 2}, predictor_cuts=cuts,
+            )
+        self.assertEqual(events, ["预测", "更新预测器", "评分", "评分", "更新策略", "预测", "更新预测器"])
+        self.assertEqual([c.kwargs.get("generator") for c in draw.call_args_list], [rng, rng, None, None])
+        graphs = [c.args[0].bonds[0] for c in calls.call_args_list[:3]]
+        self.assertEqual([(g[0, 1].item(), g[2, 3].item()) for g in graphs], [(0, 1), (1, 1), (0, 0)])
+        self.assertEqual((cuts.cut_pairs.item(), count, rate, unique), (1, 0.5, 0.25, 1.5))
 
     def test_k16_single_pair_and_equal_reward_gradients(self):
         pair, label = collate_pairs(self.samples[:1])

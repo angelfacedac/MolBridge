@@ -25,7 +25,7 @@ from .fixed_cuts import fixed_loader, greedy_masks
 from .isolated_reward import exclude_group, grouped_loader, isolated_path, reward_ids
 from .metrics import batch_loss, score_predictions, write_predictions
 from .model import MolBridge, assemble_pair
-from .rloo import greedy_batch, rloo_batch
+from .rloo import RLOO_FIELDS, greedy_batch, joint_rloo_batch, rloo_batch
 from .stages import (
     check_context, load_policy, load_rewards, resolve_stages, reward_partition, sha256, stage_config, stage_path,
 )
@@ -160,11 +160,12 @@ def train_epoch(model, loader, optimizer, device, *, clip_norm, policy=None, cut
     return total_loss / len(loader.dataset)
 
 
-def train_discounted_epoch(model, policy, loader, optimizer, policy_optimizer, device, *,
-                           clip_norm, discount, predictor_cuts):
-    """OPT-004/9：每个 batch 独立采样两次，先更新预测器，再更新策略。"""
-    total_loss = reward_sum = return_sum = 0.0
-    cut_count = 0
+def train_alternating_epoch(model, policy, loader, optimizer, policy_optimizer, device, *,
+                            clip_norm, strategy, predictor_cuts):
+    """每批先采样一次更新预测器，再独立采样更新策略。/9 逐步评分，/14 只比较最终图。"""
+    rloo = strategy.get("estimator") == "rloo"
+    total_loss = 0.0
+    totals = torch.zeros(len(RLOO_FIELDS) if rloo else 3, device=device, dtype=torch.float64)
     for pairs, labels in loader:
         pairs, labels = pairs.to(device), labels.to(device)
         model.train()
@@ -174,18 +175,22 @@ def train_discounted_epoch(model, policy, loader, optimizer, policy_optimizer, d
         total_loss += update_predictor(model, pairs, labels, optimizer, clip_norm, policy, predictor_cuts)
 
         if pairs.bridges.size(1) == 0:
+            if rloo:
+                totals[3] += len(labels)  # 每个药对只有一种最终图。
             continue  # 整批都没有可选动作，仍保留上面的预测器更新。
         model.eval()
         model.zero_grad(set_to_none=True)
         policy.train()
         # 用刚更新的同一份预测器权重给完整图和重新采样的路径评分。
-        loss, reward, cuts, returns = discounted_reward_loss(model, policy, pairs, labels, discount)
+        if rloo:
+            loss, stats = joint_rloo_batch(model, policy, pairs, labels, strategy["rloo_k"])
+        else:
+            loss, reward, cuts, returns = discounted_reward_loss(model, policy, pairs, labels, strategy["discount"])
+            stats = torch.stack((reward.sum(), cuts.sum(), returns.sum()))
         update_weights(policy, policy_optimizer, loss, clip_norm)
-        reward_sum += reward.sum().item()
-        cut_count += cuts.sum().item()
-        return_sum += returns.sum().item()
+        totals += stats
     n = len(loader.dataset)
-    return total_loss / n, reward_sum / n, cut_count / n, return_sum / n
+    return total_loss / n, *(totals / n).tolist()
 
 
 @torch.inference_mode()
@@ -307,7 +312,7 @@ def rloo_epoch(policy, judges, loader, device, strategy, clip_norm, optimizer=No
     """训练时每个药对有 K 条路径，验证时只看贪心路径。均按药对数汇总。"""
     training = optimizer is not None
     policy.train(training)
-    total = torch.zeros(6 if training else 5, device=device, dtype=torch.float64)
+    total = torch.zeros(len(RLOO_FIELDS) if training else 5, device=device, dtype=torch.float64)
     for pairs, labels, groups in loader:
         if not pairs.bridges.size(1):
             if training:
@@ -342,8 +347,7 @@ def fit_isolated_policy(config, judges, loaders, directory, device, context):
     with (directory / "policy_history.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
         if rloo:
-            writer.writerow(["epoch", "lr", "sample_reward", "sample_cuts", "sample_cut_rate",
-                             "sample_unique_graphs", "sample_reward_std", "sample_advantage_rate",
+            writer.writerow(["epoch", "lr", *RLOO_FIELDS,
                              "val_reward", "val_cuts", "val_cut_rate", "val_stop_rate_if_eligible"])
         else:
             writer.writerow(["epoch", "lr", "sample_reward", "sample_cuts", "sample_return", "sample_cut_rate",
@@ -508,7 +512,8 @@ def fit_predictor(config, dataset, fold, directory, device, train_loader, valid_
     sequential = strategy is not None and not two_stage
     objective = strategy.get("objective", "reinforce") if strategy else None
     all_actions = objective == "expected_immediate_reward"
-    discounted = objective == "discounted_reinforce"
+    alternating = objective in ("discounted_reinforce", "alternating_reinforce")
+    rloo = alternating and strategy.get("estimator") == "rloo"
     sample_for_predictor = sequential and strategy.get("sample_for_predictor", False)
     # 每折只创建一次，给预测器采样不消耗 Dropout 和数据打乱的随机数。
     predictor_rng = None
@@ -527,13 +532,16 @@ def fit_predictor(config, dataset, fold, directory, device, train_loader, valid_
             columns.extend(["train_cut_rate", "val_stop_rate"])
         if all_actions:
             columns.extend(["expected_reward", "trial_cuts"])
-        if discounted:
-            columns.append("sample_return")
+        stats_fields = ()
+        if alternating:
+            stats_fields = RLOO_FIELDS[2:] if rloo else ("sample_return",)
+            columns.extend(stats_fields)
         writer.writerow(columns)
         for epoch in range(1, settings["epochs"] + 1):
             soft = two_stage and epoch <= pretrain
             lr = policy_lr = loss = reward = cuts = train_cut_rate = None
-            expected_reward = trial_cuts = sample_return = None
+            expected_reward = trial_cuts = None
+            policy_stats = [None] * len(stats_fields)
             if not two_stage or soft:
                 lr = set_learning_rate(optimizer, epoch, settings["lr"],
                                        pretrain if soft else settings["epochs"], settings["warmup_epochs"])
@@ -565,10 +573,10 @@ def fit_predictor(config, dataset, fold, directory, device, train_loader, valid_
                                               settings["epochs"] - pretrain, settings["warmup_epochs"])
                 if sequential:
                     predictor_cuts = PredictorCuts(device, generator=predictor_rng)
-                if discounted:
-                    loss, reward, cuts, sample_return = train_discounted_epoch(
+                if alternating:
+                    loss, reward, cuts, *policy_stats = train_alternating_epoch(
                         model, policy, train_loader, optimizer, policy_optimizer, device,
-                        clip_norm=settings["clip_norm"], discount=strategy["discount"], predictor_cuts=predictor_cuts,
+                        clip_norm=settings["clip_norm"], strategy=strategy, predictor_cuts=predictor_cuts,
                     )
                 elif all_actions:
                     reward, cuts, expected_reward, trial_cuts = train_expected_reward_epoch(
@@ -580,7 +588,7 @@ def fit_predictor(config, dataset, fold, directory, device, train_loader, valid_
                         positive_reward_scale=strategy.get("positive_reward_scale", 1.0),
                     )
                 if sequential:
-                    if not discounted:
+                    if not alternating:
                         loss = train_epoch(model, train_loader, optimizer, device, clip_norm=settings["clip_norm"],
                                            policy=policy, cuts=predictor_cuts)
                     train_cut_rate = predictor_cuts.cut_pairs.item() / len(train_loader.dataset)
@@ -590,8 +598,7 @@ def fit_predictor(config, dataset, fold, directory, device, train_loader, valid_
                 extra.extend([train_cut_rate, metrics.get("immediate_stop_rate_if_eligible")])
             if all_actions:
                 extra.extend([expected_reward, trial_cuts])
-            if discounted:
-                extra.append(sample_return)
+            extra.extend(policy_stats)
             if not all(math.isfinite(value) for value in [loss, *metrics.values(), *extra] if value is not None):
                 raise FloatingPointError("训练或验证指标出现非有限值。")
             score = metrics["macro_f1"]
@@ -618,6 +625,8 @@ def fit_predictor(config, dataset, fold, directory, device, train_loader, valid_
                     saved.update(policy_mode=mode, policy_weights=policy.state_dict(), policy_args=strategy["model"],
                                  seed=settings["seed"], sample_for_predictor=sample_for_predictor,
                                  policy_objective=objective)
+                    if rloo:
+                        saved.update(policy_estimator="rloo", rloo_k=strategy["rloo_k"])
                 if two_stage:
                     saved.update(pretrain_epoch=pretrain, pretrain_policy_weights=pretrain_weights)
                 temporary = directory / "best.tmp"
@@ -680,18 +689,28 @@ def train(config, dataset, folds, data_root, output_root, device, *, config_dir=
         estimator = strategy.get("estimator", "discounted")
         if estimator not in ("discounted", "rloo"):
             raise ValueError("policy.estimator 只支持 discounted 和 rloo")
+        alternating_rloo = objective == "alternating_reinforce"
+        if alternating_rloo and (estimator != "rloo" or pretrain or not sample_for_predictor):
+            raise ValueError("alternating_reinforce 要求 estimator=rloo、pretrain_epochs=0、sample_for_predictor=true")
         if estimator == "rloo":
-            if objective != "isolated_reinforce" or strategy["model"].get("max_cuts", 4) is not None:
-                raise ValueError("rloo 要求 isolated_reinforce 和 max_cuts: null")
+            if objective != "isolated_reinforce" and not alternating_rloo:
+                raise ValueError("rloo 要求 isolated_reinforce 或 alternating_reinforce")
+            if strategy["model"].get("max_cuts", 4) is not None:
+                raise ValueError("rloo 要求 max_cuts: null")
             k = strategy.get("rloo_k", 16)
             if type(k) is not int or k < 2:
                 raise ValueError("policy.rloo_k 必须是至少为 2 的整数")
             strategy = {**strategy, "rloo_k": k, "discount": None}
             config = {**config, "policy": strategy}
-        if objective not in ("reinforce", "expected_immediate_reward", "discounted_reinforce", "isolated_reinforce"):
+            if alternating_rloo:
+                # 只保留实际生效的配置，避免把 /10 的阶段或分组写进 /14 的运行记录。
+                strategy.pop("reward_groups", None)
+                config.pop("stages", None)
+        if objective not in ("reinforce", "expected_immediate_reward", "discounted_reinforce",
+                             "isolated_reinforce", "alternating_reinforce"):
             raise ValueError(f"未知 policy.objective: {objective}")
-        if strategy["model"].get("max_cuts", 4) is None and objective != "isolated_reinforce":
-            raise ValueError("max_cuts: null 仅用于单侧隔离奖励策略 isolated_reinforce")
+        if strategy["model"].get("max_cuts", 4) is None and objective != "isolated_reinforce" and not alternating_rloo:
+            raise ValueError("max_cuts: null 仅用于单侧隔离奖励或每批交替的 RLOO")
         if objective == "isolated_reinforce":
             if mode != "unified_softmax" or sample_for_predictor or pretrain:
                 raise ValueError("isolated_reinforce 要求 unified_softmax、sample_for_predictor=false、pretrain_epochs=0")
