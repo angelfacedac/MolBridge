@@ -2,6 +2,18 @@
 
 MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 CSV 的列名为 `smile_1,smile_2,label`，标签从 0 开始。内置 Deng、Ryu 及 inductive 划分，数据位于根目录的 `data/`。
 
+## /12 让策略决定删多少条桥边
+
+复用 /10 第一阶段的 5 个冻结奖励预测器和药物分组。在项目根目录复制一份 `config.yml` 为 `opt12.yml`，将 `policy.model.max_cuts` 设为 `null`，`policy.lr` 设为 `0.0005`。保留预测器学习率 `training.lr: 0.005`。下面的目录应包含 `reward_plan.json`、`drug_groups.json` 和五个 `reward-k/`。
+
+```bash
+python main.py --config opt12.yml --dataset Deng --fold 0 --stages 2 3 --reward-dir runs/deng0-rewards
+```
+
+沿用 /10 的单侧隔离奖励和选模方式。每个药对两侧初始共有 M 条桥边，已删 t 条时，STOP 网络的进度输入为 `t / M`。策略可以第一步就停止，也可以一直删到没有桥边。初始无桥的药对直接保留完整图。第二阶段训练时采样，验证和第三阶段固定切分时贪心选择。重评从权重恢复删边规则。
+
+`test_controls.json` 的 `diagnostics` 中，`mean_cuts_per_pair` 和 `over_four_cuts_rate` 统计全部药对的平均删边数和删边数超过 4 条的比例。`voluntary_stop_rate_if_eligible` 和 `all_bridges_cut_rate_if_eligible` 只统计初始有桥的药对，分别表示主动 STOP（含首步）和删光桥边的比例。没有符合条件的药对时这两项为 `null`。
+
 ## /11 按 BRICS 规则切分
 
 用以下命令在 Deng 第 0 折从头训练一个预测器。省略 `--brics` 时仍按默认配置运行 /10。
@@ -83,7 +95,7 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt --device cpu
 
 在原运行目录旁重评时，默认读取 `run.json` 记录的数据目录。移动数据后可以用 `--config` 指定新位置。权重旁有 `split_hashes.json` 时，程序会先核验全部测试文件。单独复制的权重也可通过配置指定数据，实际读取的 SHA-256 会写入 `metrics.json`。
 
-## /10 的三阶段训练
+## /10 和 /12 的三阶段训练
 
 ### 如何分阶段运行
 

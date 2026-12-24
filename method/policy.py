@@ -6,6 +6,7 @@ from typing import NamedTuple
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint
 
 from .data import ATOM_DIM, DrugPairBatch
 from .model import GraphRefinementBlock, PairGraph, atom_encoder, multiscale_features
@@ -70,19 +71,28 @@ class BridgeScorer(nn.Module):
 class BridgePolicy(BridgeScorer):
     """OPT-004/1：每步先选择是否停止，继续时再选一条边。"""
 
-    def __init__(self, max_cuts: int = 4, hidden_dim: int = 64, ffn_dim: int = 256, num_layers: int = 2):
+    def __init__(self, max_cuts: int | None = 4, hidden_dim: int = 64, ffn_dim: int = 256, num_layers: int = 2):
         super().__init__(hidden_dim, ffn_dim, num_layers)
-        if type(max_cuts) is not int or max_cuts < 1:
-            raise ValueError("删边上限必须是正整数")
+        if max_cuts is not None and (type(max_cuts) is not int or max_cuts < 1):
+            raise ValueError("删边上限必须是正整数或 null")
         self.max_cuts = max_cuts
         self.stop = scoring_mlp(2 * hidden_dim + 1, hidden_dim)
 
     def scores(self, batch: DrugPairBatch, graph: PairGraph, step: int) -> tuple[Tensor, Tensor]:
         g_a, g_b, edge_logits = self.encode(batch, graph)
-        progress = g_a.new_full((len(g_a), 1), step / self.max_cuts)
+        if self.max_cuts is None:
+            # /12 的每个活跃药对都已删 step 条，分母只数该药对两侧的初始桥边。
+            total = (batch.bridges[:, :, 0] >= 0).sum(1, keepdim=True)
+            progress = (step / total.clamp_min(1)).masked_fill(total <= step, 0)
+        else:
+            progress = g_a.new_full((len(g_a), 1), step / self.max_cuts)
         stop_input = torch.cat((g_a + g_b, (g_a - g_b).abs(), progress), dim=-1)
         stop_logits = self.stop(stop_input).squeeze(-1)
         return stop_logits, edge_logits
+
+    def _scores_from_mask(self, batch, full, removed, step):
+        current = cut_bridges(full, batch.bridges, removed)
+        return self.scores(batch, current, step)
 
     def choose_action(self, stop_logits: Tensor, edge_logits: Tensor, active: Tensor, sample: bool,
                       generator: torch.Generator | None = None):
@@ -107,10 +117,17 @@ class BridgePolicy(BridgeScorer):
         removed = torch.zeros_like(valid)
         active = valid.any(dim=1)
         current = graph
-        for step in range(min(self.max_cuts, valid.size(1))):
+        limit = valid.size(1) if self.max_cuts is None else min(self.max_cuts, valid.size(1))
+        for step in range(limit):
             if not active.any():
                 break
-            stop_logits, edge_logits = self.scores(batch, current, step)
+            if self.max_cuts is None and torch.is_grad_enabled():
+                # 长路径只保存原图和各步的删边掩码，反传时重算打分，不重复采样动作。
+                stop_logits, edge_logits = checkpoint(
+                    self._scores_from_mask, batch, graph, removed, step, use_reentrant=False, preserve_rng_state=False,
+                )
+            else:
+                stop_logits, edge_logits = self.scores(batch, current, step)
             edge_logits = edge_logits.masked_fill(~valid | removed, -torch.inf)
             stop, choice, action_log_prob = self.choose_action(stop_logits, edge_logits, active, sample, generator)
 

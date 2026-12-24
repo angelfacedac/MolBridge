@@ -31,7 +31,7 @@ policy:
   positive_reward_scale: 1.0  # 不放大正收益。
   lr: 0.002
   model:
-    max_cuts: 4
+    max_cuts: 4  # /12 设为 null，按药对初始桥边数计算进度，直到 STOP 或无桥可删。
     hidden_dim: 64
     ffn_dim: 256
     num_layers: 2

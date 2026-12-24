@@ -10,7 +10,7 @@ import torch
 
 from .metrics import score_predictions
 from .model import assemble_pair
-from .policy import cut_bridges
+from .policy import UnifiedBridgePolicy, cut_bridges
 
 
 class PredictorCuts:
@@ -54,7 +54,7 @@ def matched_random_cuts(batch, removed, generator):
     return chosen
 
 
-def describe_cuts(dataset, selections, path):
+def describe_cuts(dataset, selections, path, *, uncapped=False):
     """编号还原到各分子内部，方便核查同一种药更换配对对象时的切分位置。"""
     cache = dataset.molecule_cache
 
@@ -68,16 +68,18 @@ def describe_cuts(dataset, selections, path):
 
     partners, patterns = defaultdict(set), defaultdict(set)
     size_counts, cut_counts = Counter(), Counter()
-    eligible = immediate_stop = 0
+    eligible = immediate_stop = exhausted = 0
     with path.open("w", encoding="utf-8") as stream:
         for (a, b, _), selected in zip(dataset.records, selections, strict=True):
             split = len(cache[a].features)
             cuts_a = tuple((i, j) for i, j in selected if i < split)
             cuts_b = tuple((i - split, j - split) for i, j in selected if i >= split)
             cut_counts[len(selected)] += 1
-            if len(cache[a].bridges) + len(cache[b].bridges):
+            total = len(cache[a].bridges) + len(cache[b].bridges)
+            if total:
                 eligible += 1
                 immediate_stop += int(not selected)
+                exhausted += int(len(selected) == total)
             row = {}
             for key, drug, other, cuts in (("left", a, b, cuts_a), ("right", b, a, cuts_b)):
                 sizes = component_sizes(drug, cuts)
@@ -89,7 +91,7 @@ def describe_cuts(dataset, selections, path):
             stream.write(json.dumps(row, separators=(",", ":")) + "\n")
 
     multiple = [drug for drug, others in partners.items() if len(others) > 1]
-    return {
+    stats = {
         "pairs": len(selections), "pairs_with_bridges": eligible,
         "immediate_stop_rate_if_eligible": immediate_stop / eligible if eligible else None,
         "cuts_per_pair": dict(sorted(cut_counts.items())),
@@ -98,6 +100,15 @@ def describe_cuts(dataset, selections, path):
         "drugs_with_bridges_and_multiple_partners": len(multiple),
         "drugs_with_different_cuts": sum(len(patterns[drug]) > 1 for drug in multiple),
     }
+    if uncapped:
+        # /12 只有两种结束方式。原本无桥的药对不计入停止方式的分母。
+        stats.update(
+            mean_cuts_per_pair=mean(map(len, selections)),
+            over_four_cuts_rate=sum(len(cuts) > 4 for cuts in selections) / len(selections),
+            voluntary_stop_rate_if_eligible=(eligible - exhausted) / eligible if eligible else None,
+            all_bridges_cut_rate_if_eligible=exhausted / eligible if eligible else None,
+        )
+    return stats
 
 
 def describe_brics(records, details, path):
@@ -200,5 +211,6 @@ def compare_cuts(model, policy, loader, device, seed, trace_path, *, pretrained=
         values = [row[key] for row in repeats if row[key] is not None]
         summary[key] = {"mean": mean(values) if values else None, "std": stdev(values) if len(values) > 1 else None}
     report["random"] = {"seeds": seeds, "summary": summary, "repeats": repeats}
-    report["diagnostics"] = describe_cuts(loader.dataset, selections, trace_path)
+    uncapped = isinstance(policy, UnifiedBridgePolicy) and policy.max_cuts is None
+    report["diagnostics"] = describe_cuts(loader.dataset, selections, trace_path, uncapped=uncapped)
     return report, predictions, probabilities

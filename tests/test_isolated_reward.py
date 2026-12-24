@@ -1,4 +1,4 @@
-"""OPT-004/10 的单侧隔离、路径收益、固定切分和三阶段选模。"""
+"""OPT-004/10、/12 的单侧隔离、路径收益、固定切分和三阶段选模。"""
 
 import csv
 import json
@@ -15,6 +15,7 @@ import torch
 import yaml
 
 from main import main
+from method.cut_analysis import describe_cuts
 from method.data import DrugPair, collate_pairs, make_loader, molecule_graph
 from method.fixed_cuts import fixed_loader, greedy_masks
 from method.isolated_reward import SideRewards, drug_groups, exclude_group, grouped_loader, isolated_path, reward_ids
@@ -166,6 +167,80 @@ class IsolatedRewardTests(unittest.TestCase):
         torch.testing.assert_close(self.cache["CCC"].bond_weight, original)
 
 
+class UncappedPolicyTests(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(42)
+        self.policy = UnifiedBridgePolicy(max_cuts=None, hidden_dim=8, ffn_dim=16)
+        # 两侧桥边总数分别为 8、5、1、0，最后一行只有环内边与自环。
+        self.rows = [DrugPair("CCCCC", "CCCCC", 0), DrugPair("CCCCCC", "N", 1),
+                     DrugPair("CC", "O", 2), DrugPair("C1CC1", "N", 0)]
+        cache = {s: molecule_graph(s).to_edges() for row in self.rows for s in row[:2]}
+        loader = make_loader(self.rows, cache, dict(batch_size=4, num_workers=0))
+        self.dataset = loader.dataset
+        self.pairs, self.labels = next(iter(loader))
+        self.full = assemble_pair(self.pairs)
+
+    @torch.no_grad()
+    def test_greedy_stops_at_three_quarters_of_each_pairs_bridges(self):
+        # 边得分恒为 0，STOP 得分为 t/M - 0.75，并列时选 STOP。
+        for param in self.policy.parameters():
+            param.zero_()
+        self.policy.stop[0].weight[0, -1] = 1
+        self.policy.stop[-1].weight[0, 0] = 1
+        self.policy.stop[-1].bias.fill_(-0.75)
+        path = self.policy(self.pairs, self.full)
+        self.assertEqual(path.removed.sum(1).tolist(), [6, 4, 1, 0])
+        self.assertTrue(torch.isfinite(path.log_prob).all())
+        self.assertEqual(path.log_prob[-1].item(), 0.)
+        torch.testing.assert_close(path.graph.bonds[-1], self.full.bonds[-1])
+
+        self.policy.stop[-1].bias.fill_(-2)
+        path = self.policy(self.pairs, self.full)
+        torch.testing.assert_close(path.removed, self.pairs.bridges[:, :, 0] >= 0)
+        torch.testing.assert_close(path.graph.bonds.diagonal(dim1=1, dim2=2),
+                                   self.full.bonds.diagonal(dim1=1, dim2=2))
+        self.policy.stop[-1].bias.fill_(1)
+        self.assertFalse(self.policy(self.pairs, self.full).removed.any())
+
+    def test_long_sampled_paths_match_direct_scoring_and_gradients(self):
+        judges = [tiny_predictor().eval().requires_grad_(False) for _ in range(2)]
+        groups = torch.tensor([[0, 1]] * 4)
+        # 第一行删 5 条再主动停，第二行删光，第三行立即停，第四行无桥。
+        draws = [torch.tensor([[i], [i], [0], [0]]) for i in [1, 2, 3, 4, 5, 0]]
+        def run():
+            with patch("torch.multinomial", side_effect=draws) as sample:
+                result = isolated_path(self.policy, judges, self.pairs, self.labels, groups, sample=True, discount=0.9)
+                grads = torch.autograd.grad(result[0], tuple(self.policy.parameters()))
+                self.assertEqual(sample.call_count, 6)
+            self.assertEqual(result[2].tolist(), [5, 5, 0, 0])
+            self.assertTrue(any(g.abs().sum() > 0 for g in grads))
+            return result, grads
+
+        actual = run()
+        with patch("method.policy.checkpoint", side_effect=lambda fn, *args, **kwargs: fn(*args)):
+            direct = run()
+        torch.testing.assert_close(actual, direct, rtol=0, atol=0)
+
+    def test_stop_rates_exclude_pairs_without_bridges(self):
+        def stats(rows, selections):
+            with TemporaryDirectory() as tmp:
+                return describe_cuts(rows, selections, Path(tmp) / "cuts.jsonl", uncapped=True)
+
+        selected = [edges[:k].tolist() for edges, k in zip(self.pairs.bridges, [4, 5, 0, 0])]
+        result = stats(self.dataset, selected)
+        self.assertEqual(result["mean_cuts_per_pair"], 9 / 4)
+        self.assertEqual(result["over_four_cuts_rate"], 1 / 4)
+        self.assertEqual(result["voluntary_stop_rate_if_eligible"], 2 / 3)
+        self.assertEqual(result["all_bridges_cut_rate_if_eligible"], 1 / 3)
+        self.assertEqual(result["immediate_stop_rate_if_eligible"], 1 / 3)
+        no_bridge = make_loader(self.rows[-1:], self.dataset.molecule_cache, dict(batch_size=1, num_workers=0))
+        pairs, _ = next(iter(no_bridge))
+        self.assertEqual(list(self.policy.steps(pairs, assemble_pair(pairs), sample=True)), [])
+        result = stats(no_bridge.dataset, [[]])
+        self.assertIsNone(result["voluntary_stop_rate_if_eligible"])
+        self.assertIsNone(result["all_bridges_cut_rate_if_eligible"])
+
+
 class ThreeStageTests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
@@ -309,6 +384,22 @@ class ThreeStageTests(unittest.TestCase):
         result = self.run_steps([], predictor={"checkpoint": str((third / "best.pt").relative_to(self.root))})
         self.assertEqual((result / "test_predictions.csv").read_bytes(), (third / "test_predictions.csv").read_bytes())
         self.assertFalse((result / "history.csv").exists())
+
+    def test_uncapped_reuses_reward_group_and_replays_from_predictor(self):
+        first = self.run_steps([1])
+        self.cfg["policy"]["model"]["max_cuts"] = None
+        second = self.run_steps([2], reward={"checkpoint_dir": str(first)}, policy={"lr": 0.0005})
+        cfg = yaml.safe_load((second.parent / "config.yml").read_text())
+        self.assertIsNone(cfg["policy"]["model"]["max_cuts"])
+        self.assertEqual(cfg["stages"]["policy"]["lr"], 0.0005)
+        third = self.run_steps([3], policy={"checkpoint": str(second / "policy.pt")})
+        saved = torch.load(third / "best.pt", weights_only=True)
+        self.assertIsNone(saved["policy_args"]["max_cuts"])
+        report = json.loads((third / "test_controls.json").read_text())
+        self.assertIn("voluntary_stop_rate_if_eligible", report["diagnostics"])
+        replay = self.run_steps([], predictor={"checkpoint": str(third / "best.pt")})
+        for name in ("test_controls.json", "test_cuts.jsonl", "test_predictions.csv", "metrics.json"):
+            self.assertEqual((third / name).read_bytes(), (replay / name).read_bytes())
 
     def test_shared_directory_and_incomplete_groups(self):
         reward = {"checkpoint_dir": "shared"}

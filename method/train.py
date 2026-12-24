@@ -643,6 +643,8 @@ def train(config, dataset, folds, data_root, output_root, device, *, config_dir=
         objective = strategy.get("objective", "reinforce")
         if objective not in ("reinforce", "expected_immediate_reward", "discounted_reinforce", "isolated_reinforce"):
             raise ValueError(f"未知 policy.objective: {objective}")
+        if strategy["model"].get("max_cuts", 4) is None and objective != "isolated_reinforce":
+            raise ValueError("max_cuts: null 仅用于单侧隔离奖励策略 isolated_reinforce")
         if objective == "isolated_reinforce":
             if mode != "unified_softmax" or sample_for_predictor or pretrain:
                 raise ValueError("isolated_reinforce 要求 unified_softmax、sample_for_predictor=false、pretrain_epochs=0")

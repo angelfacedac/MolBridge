@@ -56,7 +56,8 @@ class PolicyTrainingTests(unittest.TestCase):
     def test_invalid_sequential_settings(self):
         policy = self.config["policy"]
         for obj, key, value in [(policy, "pretrain_epochs", 200), (policy, "lr", 0.),
-                                (policy["model"], "max_cuts", 0), (self.config["model"], "pair_readout", "sum"),
+                                (policy["model"], "max_cuts", 0), (policy["model"], "max_cuts", None),
+                                (self.config["model"], "pair_readout", "sum"),
                                 (self.config["model"], "use_learned_graph", True)]:
             with self.subTest(key=key), patch.dict(obj, {key: value}), self.assertRaises(ValueError):
                 self.run_training()
