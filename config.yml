@@ -19,13 +19,14 @@ model:
   use_learned_graph: false
   pair_readout: concat  # 沿用 INV-001/OPT-000/4 的分侧求和与拼接。
 
-# INV-004/OPT-004/9。设为 policy: null 可单独复跑完整图基线。
+# INV-004/OPT-004/10。设为 policy: null 可单独复跑完整图基线。
 policy:
   mode: unified_softmax  # STOP 和两侧剩余桥边一起做 Softmax。
-  objective: discounted_reinforce  # 每批先更新预测器，再按逐步折扣收益更新策略。
+  objective: isolated_reinforce  # 先训练奖励预测器，再单独学习策略，最后固定切法训练新预测器。
+  reward_groups: 5  # 每组一个预测器，训练和选模都排除本组药物。
   discount: 0.9
-  sample_for_predictor: true  # 两次训练独立采样，验证和测试始终贪心。
-  pretrain_epochs: 0  # 从第一批开始交替训练。
+  sample_for_predictor: false  # 只有强化学习训练时采样。
+  pretrain_epochs: 0  # 不做联合预训练。
   positive_reward_scale: 1.0  # 不放大正收益。
   lr: 0.002
   model:
@@ -42,7 +43,7 @@ training:
   lr: 0.005
   weight_decay: 0.01
   clip_norm: 1.0
-  epochs: 200
-  # 两套优化器从各自启用时开始预热、余弦衰减。
+  epochs: 200  # /10 中每个奖励预测器、策略和最终预测器各自的轮数。
+  # 每个网络独立预热和余弦衰减。
   warmup_epochs: 5
   patience: 0  # 0 表示关闭早停，仍按验证 Macro-F1 保存最佳权重。

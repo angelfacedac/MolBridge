@@ -1,4 +1,4 @@
-# MolBridge · INV-004/OPT-004/9
+# MolBridge · INV-004/OPT-004/10
 
 MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 CSV 的列名为 `smile_1,smile_2,label`，标签从 0 开始。内置 Deng、Ryu 及 inductive 划分，数据位于根目录的 `data/`。
 
@@ -8,10 +8,10 @@ MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 C
 
 1. **选边。** 每步用两层 MGRM 重新编码当前图。STOP 得分来自两侧分子表示和已删边数。每条桥边的得分来自两端原子表示之和、逐维绝对差和对侧分子的原子均值。将 STOP 和两侧剩余桥边的原始得分拼在一起做一次 Softmax。若有 3 条桥边且所有动作同分，采样时每个动作的概率都是 25%。
 2. **预测。** 独立的三层 MGRM 分别对两侧所有原子的第 0～3 轮表示求和，按 CSV 顺序拼接两个 256 维向量后分类。
-3. **每步与完整图比较。** 只评价采样路径上的动作。执行动作后，奖励为 `r_t = CE(完整图) − CE(动作后的图)`。主动 STOP 沿用当前图的收益，第一步就 STOP 时为 0。无桥可删或删满 4 条时直接结束。
+3. **每步与完整图比较。** 只评价采样路径上的动作。/10 将两侧单独计算的收益相加，详见下文。/9 执行动作后，奖励为 `r_t = CE(完整图) − CE(动作后的图)`。主动 STOP 沿用当前图的收益，第一步就 STOP 时为 0。无桥可删或删满 4 条时直接结束。
 4. **从后往前累计收益。** 回合结束后令 `G_T = 0`，逐步计算 `G_t = r_t + 0.9 G_{t+1}`。每个药对的策略损失为 `−Σ G_t log π(a_t | S_t)`，只对动作的对数概率反传，最后对批内药对取均值。
 
-[config.yml](config.yml) 默认启用 /9。复跑 /1～/8 推荐直接使用原运行目录中的配置。/1～/6 省略 `policy.objective` 或设为 `reinforce`，/1～/5 还需省略 `policy.sample_for_predictor` 或设为 `false`。
+[config.yml](config.yml) 默认启用 /10。复跑 /1～/9 推荐直接使用原运行目录中的配置。/1～/6 省略 `policy.objective` 或设为 `reinforce`，/1～/5 还需省略 `policy.sample_for_predictor` 或设为 `false`。
 
 | 实验 | 配置 |
 |---|---|
@@ -22,6 +22,7 @@ MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 C
 | /6 统一动作分布，训练预测器时重新采样 | `policy.mode: unified_softmax`，`policy.sample_for_predictor: true` |
 | /7、/8 每步评价全部动作 | 保留 /6 的两项设置，使用 `policy.objective: expected_immediate_reward`。/7 预训练 20 轮，/8 预训练 0、1、2 轮 |
 | /9 每批交替，逐步折扣 | 保留 /6 的两项设置，使用 `policy.objective: discounted_reinforce`、`policy.discount: 0.9`、`policy.pretrain_epochs: 0` |
+| /10 单侧药物隔离，分三阶段训练 | `policy.objective: isolated_reinforce`，`policy.reward_groups: 5`，`policy.sample_for_predictor: false`，`policy.pretrain_epochs: 0` |
 | 完整图基线 | `policy: null` |
 
 源码集中在 `method/`。根目录的 `data/` 存放实验数据，`method/data/` 提供原子编码、分子图和数据加载代码。
@@ -37,6 +38,8 @@ MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 C
 | 桥边打分、软删边与硬删边 | [policy.py](method/policy.py) |
 | 分块试删与逐步期望收益 | [expected_reward.py](method/expected_reward.py) |
 | 采样路径的逐步评分与折扣累计收益 | [discounted_reward.py](method/discounted_reward.py) |
+| /10 分组及单侧奖励 | [isolated_reward.py](method/isolated_reward.py) |
+| /10 缓存贪心切法与固定输入 | [fixed_cuts.py](method/fixed_cuts.py) |
 | 推理对照与切分统计 | [cut_analysis.py](method/cut_analysis.py) |
 | 训练、选模与重评 | [train.py](method/train.py) |
 | 计算评价指标、保存逐药对预测 | [metrics.py](method/metrics.py) |
@@ -62,9 +65,19 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt --device cpu
 
 在原运行目录旁重评时，默认读取 `run.json` 记录的数据目录。移动数据后可以用 `--config` 指定新位置。权重旁有 `split_hashes.json` 时，程序会先核验全部测试文件。单独复制的权重也可通过配置指定数据，实际读取的 SHA-256 会写入 `metrics.json`。
 
-## 交替训练与选模
+## /10 的三阶段训练
 
-用 `python main.py --dataset Deng --fold 0` 在第 0 折运行 /9。两个网络随机初始化，预训练 0 轮，直接交替训练 200 轮。默认 FP32、seed 42、batch size 512、AdamW、权重衰减 0.01、梯度裁剪上限 1.0。预测器和策略的峰值学习率分别为 0.005、0.002，均预热 5 轮再余弦衰减，关闭早停。
+用 `python main.py --dataset Deng --fold 0` 运行第 0 折。按 CSV 中的 SMILES 标识药物，保留输入顺序。每个网络独立初始化，默认各训练 200 轮，使用 C24 的 seed 42、batch size 512、AdamW、5 轮预热和余弦衰减。预测器和策略的峰值学习率分别由 `training.lr` 和 `policy.lr` 控制。
+
+1. **训练奖励预测器。** 将排好序的训练药物用固定种子打乱，轮流分到 5 组（0～4）。验证集独有药物另行分组。训练和验证第 k 个预测器时，排除任一侧属于第 k 组的药对。各自按验证 Macro-F1 选权重并冻结。分组见 `drug_groups.json`，各组的训练曲线、权重和分组后缺失的类别见 `reward-k/`。
+2. **只训练策略。** 对药对 A、B，策略同时看到两侧当前切法。评价 A 时，只把 A 的切分图和 B 的完整图交给没有见过 A 的预测器，计算完整图与单侧切分图的交叉熵之差。评价 B 时同理。两项相加得到每步奖励，沿用 /9 的折扣累计收益。训练采样，验证贪心，按验证集平均最终收益 `val_reward` 选出 `policy.pt`，同分保留首次。`policy_history.csv` 同时记录采样与验证时的删边数和删边率。
+3. **固定切法，训练最终预测器。** 用入选策略贪心生成各划分的切法，`fixed_cuts.pt` 的布尔掩码按 CSV 原行序、左药后右药的桥边顺序保存。训练时切法随药对一起打乱，预测器从头训练，按验证 Macro-F1 选模。`best.pt` 同时保存预测器和策略权重，单独重评时无需 5 个奖励预测器。
+
+`validation_only: true` 时只缓存训练和验证切法，选定配置后通过 `--evaluate` 生成测试切法并做完整图、策略切分和 10 次等量随机切分对照。
+
+## /9 的交替训练与选模
+
+使用 /9 归档配置运行。两个网络随机初始化，预训练 0 轮，直接交替训练 200 轮。默认 FP32、seed 42、batch size 512、AdamW、权重衰减 0.01、梯度裁剪上限 1.0。预测器和策略的峰值学习率分别为 0.005、0.002，均预热 5 轮再余弦衰减，关闭早停。
 
 - **每批先更新预测器。** 冻结策略，从完整图采样一条路径，用最终图的分类交叉熵更新预测器。此次采样使用每折以 `training.seed + 1` 初始化的独立随机数生成器。
 - **同批再更新策略。** 固定刚更新的预测器并关闭 Dropout，从完整图重新采样，用同一份预测器权重逐步评分。按折扣累计收益更新策略后再读取下一批。

@@ -1,0 +1,213 @@
+"""OPT-004/10 的单侧隔离、路径收益、固定切分和三阶段选模。"""
+
+import csv
+import json
+import unittest
+from contextlib import redirect_stdout
+from copy import deepcopy
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import torch
+import yaml
+
+from method.data import DrugPair, collate_pairs, make_loader, molecule_graph
+from method.fixed_cuts import fixed_loader, greedy_masks
+from method.isolated_reward import SideRewards, drug_groups, exclude_group, grouped_loader, isolated_path
+from method.metrics import batch_loss
+from method.model import MolBridge, assemble_pair
+from method.policy import UnifiedBridgePolicy, cut_bridges
+from method.train import evaluate_checkpoint, isolated_epoch, train, train_epoch
+
+
+def tiny_predictor():
+    return MolBridge(3, hidden_dim=8, ffn_dim=16, classifier_dim=8,
+                     pair_readout="concat", use_learned_graph=False)
+
+
+class IsolatedRewardTests(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(42)
+        self.settings = dict(batch_size=3, num_workers=0)
+        self.records = [DrugPair("CCC", "CO", 0), DrugPair("CC", "N", 1),
+                        DrugPair("CCC", "CC", 2), DrugPair("C1CC1", "N", 1)]
+        self.cache = {s: molecule_graph(s).to_edges() for r in self.records for s in r[:2]}
+        self.judges = [tiny_predictor().eval().requires_grad_(False) for _ in range(2)]
+        self.policy = UnifiedBridgePolicy(hidden_dim=8, ffn_dim=16)
+        self.pairs, self.labels = collate_pairs([(self.cache[a], self.cache[b], y) for a, b, y in self.records])
+        self.groups = torch.tensor([[0, 1], [1, 0], [0, 0], [0, 0]])
+
+    def test_partition_and_shuffle(self):
+        val = [DrugPair("CN", "N", 0)]
+        groups = drug_groups(self.records, val, 42, 3)
+        self.assertEqual(groups, drug_groups(self.records[::-1], val, 42, 3))
+        self.assertEqual(set(groups), set(self.cache) | {"CN"})
+        self.assertEqual(sorted(sum(groups[s] == g for s in self.cache) for g in range(3)), [1, 2, 2])
+        for k in range(3):
+            for rows in (self.records, val):
+                self.assertEqual(exclude_group(rows, groups, k),
+                                 [r for r in rows if k not in (groups[r[0]], groups[r[1]])])
+        rows = [r._replace(label=i) for i, r in enumerate(self.records)]
+        for _, indices, ids in grouped_loader(rows, self.cache, self.settings, groups, shuffle=True):
+            self.assertEqual(ids.tolist(), [[groups[rows[i][0]], groups[rows[i][1]]] for i in indices])
+
+    def test_side_rewards_match_individual_one_sided_graphs(self):
+        batch = self.pairs
+        full = assemble_pair(batch)
+        score = SideRewards(self.judges, self.groups, batch, full, self.labels)
+        removed = batch.bridges[:, :, 0] >= 0
+        actual = score(cut_bridges(full, batch.bridges, removed))
+        # 独立逐药对计算。切掉一侧全部桥边，另一侧使用从未改过的图。
+        for i, (a, b, y) in enumerate(self.records):
+            pair, label = collate_pairs([(self.cache[a], self.cache[b], y)])
+            original = assemble_pair(pair)
+            for side in (0, 1):
+                judge = self.judges[self.groups[i, side]]
+                bonds = original.bonds.clone()
+                for x, z in pair.bridges[0]:
+                    if int(x >= pair.left_lengths[0]) == side:
+                        bonds[0, x, z] = bonds[0, z, x] = 0
+                expected = batch_loss(judge(pair), label) - batch_loss(judge(pair, original._replace(bonds=bonds)), label)
+                torch.testing.assert_close(actual[i, side], expected)
+        self.assertFalse(actual.requires_grad)
+        self.assertEqual(actual[3].tolist(), [0., 0.])
+
+    def test_sampled_path_credit_and_stops(self):
+        # 第一行先切 A，再切 B，再主动 STOP。其余行分别耗尽、首步 STOP、无桥。
+        draws = [torch.tensor(t).view(-1, 1) for t in [[1, 1, 0, 0], [3, 0, 0, 0], [0, 0, 0, 0]]]
+        full = assemble_pair(self.pairs)
+        def side_gain(index, side, edge):
+            mask = torch.zeros_like(self.pairs.bridges[:, :, 0], dtype=torch.bool)
+            mask[index, edge] = True
+            judge = self.judges[self.groups[index, side]]
+            after = cut_bridges(full, self.pairs.bridges, mask)
+            return (batch_loss(judge(self.pairs), self.labels, reduction="none")
+                    - batch_loss(judge(self.pairs, after), self.labels, reduction="none"))[index]
+        left = side_gain(0, 0, 0)
+        both = left + side_gain(0, 1, 2)
+        exhausted = side_gain(1, 0, 0)
+        with patch("torch.multinomial", side_effect=draws):
+            loss, rewards, cuts, returns = isolated_path(
+                self.policy, self.judges, self.pairs, self.labels, self.groups, sample=True, discount=0.9)
+        self.assertEqual(cuts.tolist(), [2, 1, 0, 0])
+        torch.testing.assert_close(rewards, torch.tensor([both, exhausted, 0., 0.]))
+        torch.testing.assert_close(returns, torch.tensor([left + (0.9 + 0.81) * both, exhausted, 0., 0.]))
+        loss.backward()
+        self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0 for p in self.policy.parameters()))
+        self.assertTrue(all(p.grad is None for judge in self.judges for p in judge.parameters()))
+
+    def test_cached_input_matches_greedy_graph_even_after_shuffle(self):
+        rows = [r._replace(label=i) for i, r in enumerate(self.records)]
+        loader = make_loader(rows, self.cache, self.settings)
+        with torch.no_grad():
+            self.policy.stop[-1].bias.fill_(-100)
+        masks = greedy_masks(self.policy, loader, "cpu")
+        self.assertEqual(masks.sum(1).tolist(), [3, 1, 3, 0])
+        masks[0, 1] = False  # 同一个 CCC 在另一个药对里要保留不同位置。
+        reference = cut_bridges(assemble_pair(self.pairs), self.pairs.bridges, masks)
+        original = self.cache["CCC"].bond_weight.clone()
+        fixed = fixed_loader(rows, self.cache, self.settings, masks, shuffle=True)
+        for pairs, indices in fixed:
+            graph = assemble_pair(pairs)
+            width = pairs.max_atoms
+            torch.testing.assert_close(graph.bonds, reference.bonds[indices, :width, :width])
+            torch.testing.assert_close(graph.features, reference.features[indices, :width])
+        torch.testing.assert_close(self.cache["CCC"].bond_weight, original)
+
+
+class ThreeStageTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        folder = self.root / "data/Deng/0"
+        folder.mkdir(parents=True)
+        self.rows = {}
+        drugs = ["CCC", "CNO", "CC", "C", "CO", "O", "CCO", "CN", "N", "C1CC1"]
+        for name, jump in (("train", 1), ("val", 2), ("test", 3)):
+            rows = [DrugPair(a, drugs[(i + jump) % len(drugs)], i % 3) for i, a in enumerate(drugs)]
+            if name == "val":
+                rows.append(DrugPair("CCN", "O", 2))
+            self.rows[name] = rows
+            with (folder / f"{name}.csv").open("w") as stream:
+                w = csv.writer(stream)
+                w.writerow(DrugPair._fields)
+                w.writerows(rows)
+        self.cfg = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yml").read_text())
+        self.cfg["datasets"]["Deng"]["num_classes"] = 3
+        self.cfg["model"].update(hidden_dim=8, ffn_dim=16, classifier_dim=8)
+        self.cfg["training"].update(epochs=2, warmup_epochs=0, batch_size=4)
+        self.cfg["policy"]["model"].update(hidden_dim=8, ffn_dim=16)
+
+    def run_training(self):
+        with redirect_stdout(StringIO()):
+            train(self.cfg, "Deng", [0], self.root / "data", self.root / "runs", "cpu")
+        fold, = (self.root / "runs").glob("*/fold-0")
+        return fold
+
+    def test_stage_boundaries_selection_and_replay(self):
+        strategy = self.cfg["policy"]
+        self.assertEqual((strategy["objective"], strategy["reward_groups"], strategy["sample_for_predictor"]),
+                         ("isolated_reinforce", 5, False))
+        seen, initial, policies = [], [], []
+        def predictor_epoch(model, loader, *args, **kwargs):
+            if hasattr(loader.dataset, "records"):
+                seen.append(loader.dataset.records)
+            else:
+                self.assertEqual(len(policies), 2)
+            self.assertIsNone(kwargs.get("policy"))
+            initial.append(deepcopy(model.state_dict()))
+            return train_epoch(model, loader, *args, **kwargs)
+
+        def policy_epoch(policy, judges, loader, device, strategy, clip_norm, optimizer=None):
+            self.assertEqual(len(seen), 10)
+            self.assertTrue(all(not j.training and not any(p.requires_grad for p in j.parameters()) for j in judges))
+            result = isolated_epoch(policy, judges, loader, device, strategy, clip_norm, optimizer)
+            if optimizer is not None:
+                return result
+            policies.append(deepcopy(policy.state_dict()))
+            return [-0.1 * len(policies), 2., 10. * len(policies), 1.]  # 最终收益和折扣收益的排名相反。
+
+        with patch("method.train.train_epoch", side_effect=predictor_epoch), \
+                patch("method.train.isolated_epoch", side_effect=policy_epoch), \
+                patch("method.train.greedy_masks", wraps=greedy_masks) as generate:
+            fold = self.run_training()
+        self.assertEqual(generate.call_count, 3)
+        groups = json.loads((fold / "drug_groups.json").read_text())
+        for k in range(5):
+            self.assertEqual(seen[k * 2], exclude_group(self.rows["train"], groups, k))
+            subset = json.loads((fold / f"reward-{k}/split_info.json").read_text())
+            self.assertEqual(subset["val"], len(exclude_group(self.rows["val"], groups, k)))
+            self.assertTrue((fold / f"reward-{k}/best.pt").is_file())
+        self.assertEqual(len(initial), 12)
+        torch.testing.assert_close(initial[-2], initial[0], atol=0, rtol=0)  # 第三阶段重新初始化。
+        self.assertIsNotNone(json.loads((fold / "test_controls.json").read_text())["random"])
+        saved = torch.load(fold / "best.pt", weights_only=True)
+        self.assertEqual(saved["policy_epoch"], 1)
+        self.assertEqual(saved["val_reward"], -0.1)
+        torch.testing.assert_close(saved["policy_weights"], policies[0], atol=0, rtol=0)
+        for dest in [fold, *(fold / f"reward-{k}" for k in range(5))]:
+            with (dest / "history.csv").open() as stream:
+                best = max(csv.DictReader(stream), key=lambda row: float(row["val_macro_f1"]))
+            self.assertEqual(int(best["epoch"]), torch.load(dest / "best.pt", weights_only=True)["epoch"])
+        with redirect_stdout(StringIO()):
+            evaluate_checkpoint(fold / "best.pt", self.root / "data", "cpu")
+        replay, = fold.glob("eval-*")
+        for output in ("test_cuts.jsonl", "test_controls.json", "test_predictions.csv", "metrics.json"):
+            self.assertEqual((fold / output).read_bytes(), (replay / output).read_bytes())
+
+    def test_validation_only_skips_test_masks_and_reports(self):
+        self.cfg["validation_only"] = True
+        fold = self.run_training()
+        self.assertEqual(set(torch.load(fold / "fixed_cuts.pt", weights_only=True)), {"train", "val"})
+        self.assertFalse(list(fold.glob("test_*")))
+        self.assertTrue((fold / "best.pt").exists())
+
+    def test_invalid_stage_settings(self):
+        for key, value in [("mode", "sequential"), ("sample_for_predictor", True),
+                           ("reward_groups", 1), ("pretrain_epochs", 1), ("discount", 2)]:
+            with self.subTest(key=key), patch.dict(self.cfg["policy"], {key: value}), self.assertRaises(ValueError):
+                self.run_training()
+        self.assertFalse((self.root / "runs").exists())

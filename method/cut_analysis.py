@@ -124,7 +124,7 @@ def record_pretraining(policy, loader, device, path):
 
 
 @torch.inference_mode()
-def compare_cuts(model, policy, loader, device, seed, trace_path, *, pretrained=None):
+def compare_cuts(model, policy, loader, device, seed, trace_path, *, pretrained=None, fixed_masks=None):
     """各组只改变图，预测器、样本顺序和评价口径一致。"""
     model.eval()
     policy.eval()
@@ -137,20 +137,27 @@ def compare_cuts(model, policy, loader, device, seed, trace_path, *, pretrained=
     generators = [torch.Generator(device=device).manual_seed(s) for s in seeds]
     random_scores = [[] for _ in seeds]
     labels_by_batch, selections = [], []
+    offset = 0
     for batch, labels in loader:
         pairs = batch.to(device)
         graph = assemble_pair(pairs)
-        path = policy(pairs, graph)
+        if fixed_masks is None:
+            path = policy(pairs, graph)
+            removed, selected_graph = path.removed, path.graph
+        else:
+            removed = fixed_masks[offset:offset + len(labels), :pairs.bridges.size(1)].to(device)
+            selected_graph = cut_bridges(graph, pairs.bridges, removed)
+            offset += len(labels)
         labels_by_batch.append(labels)
         scores["full"].append(model(pairs, graph).cpu())
-        scores["policy"].append(model(pairs, path.graph).cpu())
+        scores["policy"].append(model(pairs, selected_graph).cpu())
         if pretrained is not None:
             scores["pretrain_soft"].append(model(pairs, pretrained.soft_graph(pairs, graph)).cpu())
             scores["pretrain_hard"].append(model(pairs, pretrained(pairs, graph).graph).cpu())
-        selections.extend(edges[mask].tolist() for edges, mask in zip(batch.bridges, path.removed.cpu()))
+        selections.extend(edges[mask].tolist() for edges, mask in zip(batch.bridges, removed.cpu()))
         for batches, generator in zip(random_scores, generators):
             if pretrained is None:
-                mask = matched_random_cuts(pairs, path.removed, generator)
+                mask = matched_random_cuts(pairs, removed, generator)
             else:
                 mask = uniform_single_cut(pairs.bridges, generator)
             batches.append(model(pairs, cut_bridges(graph, pairs.bridges, mask)).cpu())

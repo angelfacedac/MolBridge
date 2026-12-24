@@ -30,9 +30,15 @@ def discounted_reward_loss(model: MolBridge, policy: UnifiedBridgePolicy, pairs:
         # 已结束的药对不再获得奖励，否则会把它的最后一次收益重复传给前面的动作。
         trajectory.append((step.log_prob, torch.where(step.active, reward, 0.0)))
 
-    returns = torch.zeros_like(initial_loss)
-    loss = torch.zeros_like(initial_loss)
+    loss, returns = discounted_loss(trajectory, reward, discount)
+    return loss, reward, cuts, returns
+
+
+def discounted_loss(trajectory, reward, discount):
+    """按实际动作反向累计折扣收益，/9 和 /10 共用同一 REINFORCE 目标。"""
+    returns = torch.zeros_like(reward)
+    loss = torch.zeros_like(reward)
     for log_prob, immediate in reversed(trajectory):
         returns = immediate + discount * returns
         loss = loss - returns * log_prob
-    return loss.mean(), reward, cuts, returns
+    return loss.mean(), returns

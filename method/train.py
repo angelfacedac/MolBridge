@@ -20,6 +20,8 @@ from .cut_analysis import PredictorCuts, compare_cuts, record_pretraining
 from .data import make_loader, prepare_molecule_cache, read_pairs
 from .discounted_reward import discounted_reward_loss
 from .expected_reward import expected_reward_loss
+from .fixed_cuts import fixed_loader, greedy_masks
+from .isolated_reward import drug_groups, exclude_group, grouped_loader, isolated_path
 from .metrics import batch_loss, score_predictions, write_predictions
 from .model import MolBridge, assemble_pair
 from .policy import BridgePolicy, SingleBridgePolicy, UnifiedBridgePolicy
@@ -210,7 +212,7 @@ def prepare_splits(data_root, folder, splits, num_classes):
     return records, prepare_molecule_cache(data_root, smiles)
 
 
-def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
+def evaluate_checkpoint(path, data_root, device, *, output_dir=None, fixed_masks=None):
     # 同一个入口用于训练结束时测试和日后重新评分，输出行序与原 CSV 对齐。
     saved = torch.load(path, map_location="cpu", weights_only=True)
     folder = data_root / saved["dataset"] / str(saved["fold"])
@@ -248,7 +250,7 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None):
                 record_pretraining(pretrained, loader, device, output_dir / f"{split}_pretrain.jsonl")
             report, predictions, probabilities = compare_cuts(
                 model, policy, loader, device, saved["seed"], output_dir / f"{split}_cuts.jsonl",
-                pretrained=pretrained,
+                pretrained=pretrained, fixed_masks=fixed_masks[split] if fixed_masks is not None else None,
             )
             results[split] = report["policy"]
             write_json(output_dir / f"{split}_controls.json", report)
@@ -265,20 +267,144 @@ def set_learning_rate(optimizer, epoch, peak_lr, epochs, warmup_epochs):
     return lr
 
 
+def isolated_epoch(policy, judges, loader, device, strategy, clip_norm, optimizer=None):
+    """第二阶段。训练采样，验证贪心，按药对统计最终收益和实际删边数。"""
+    training = optimizer is not None
+    policy.train(training)
+    total = torch.zeros(4, device=device, dtype=torch.float64)
+    with torch.set_grad_enabled(training):
+        for pairs, labels, groups in loader:
+            if not pairs.bridges.size(1):
+                continue  # 无桥药对计入分母，收益和删边数均为零。
+            if training:
+                optimizer.zero_grad(set_to_none=True)
+            loss, reward, cuts, returns = isolated_path(
+                policy, judges, pairs.to(device), labels.to(device), groups,
+                sample=training, discount=strategy["discount"],
+            )
+            if training:
+                update_weights(policy, optimizer, loss, clip_norm)
+            total += torch.stack((reward.sum(), cuts.sum(), returns.sum(), (cuts > 0).sum()))
+    return (total / len(loader.dataset)).tolist()
+
+
+def fit_isolated_policy(config, judges, loaders, directory, device):
+    """只用贪心路径的最终收益选策略，不让采样收益或首步折扣收益参与选模。"""
+    settings, strategy = config["training"], config["policy"]
+    torch.manual_seed(settings["seed"])
+    policy = UnifiedBridgePolicy(**strategy["model"]).to(device)
+    optimizer = torch.optim.AdamW(policy.parameters(), lr=strategy["lr"], weight_decay=settings["weight_decay"])
+    best, best_epoch = -math.inf, 0
+    with (directory / "policy_history.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["epoch", "lr", "sample_reward", "sample_cuts", "sample_return", "sample_cut_rate",
+                         "val_reward", "val_cuts", "val_cut_rate"])
+        for epoch in range(1, settings["epochs"] + 1):
+            lr = set_learning_rate(optimizer, epoch, strategy["lr"], settings["epochs"], settings["warmup_epochs"])
+            sampled = isolated_epoch(policy, judges, loaders["train"], device, strategy, settings["clip_norm"], optimizer)
+            reward, cuts, _, rate = isolated_epoch(
+                policy, judges, loaders["val"], device, strategy, settings["clip_norm"]
+            )
+            if not all(math.isfinite(x) for x in [*sampled, reward, cuts, rate]):
+                raise FloatingPointError("策略训练或验证收益出现非有限值。")
+            writer.writerow([epoch, lr, *sampled, reward, cuts, rate])
+            stream.flush()
+            print(f"policy epoch={epoch} val_reward={reward:.6f} val_cuts={cuts:.3f}", flush=True)
+            if reward > best:
+                best, best_epoch = reward, epoch
+                temporary = directory / "policy.tmp"
+                torch.save({"policy_weights": policy.state_dict(), "policy_args": strategy["model"],
+                            "policy_epoch": epoch, "val_reward": reward}, temporary)
+                temporary.replace(directory / "policy.pt")
+            if settings["patience"] and epoch - best_epoch >= settings["patience"]:
+                break
+    saved = torch.load(directory / "policy.pt", map_location="cpu", weights_only=True)
+    policy.load_state_dict(saved["policy_weights"])
+    return policy.requires_grad_(False).eval(), saved
+
+
+def prepare_fixed_policy(config, dataset, fold, records, cache, directory, device):
+    """先独立训练每个分组的奖励预测器，再将全部预测器冻结供强化学习使用。"""
+    settings, strategy = config["training"], config["policy"]
+    count = strategy["reward_groups"]
+    groups = drug_groups(records["train"], records["val"], settings["seed"], count)
+    write_json(directory / "drug_groups.json", groups)
+    judges = []
+    for k in range(count):
+        subset = {key: exclude_group(records[key], groups, k) for key in ("train", "val")}
+        if not subset["train"] or not subset["val"]:
+            raise ValueError(f"排除药物组 {k} 后训练集或验证集为空")
+        dest = directory / f"reward-{k}"
+        dest.mkdir()
+        # 隔离药物可能使稀有类别在该组训练集中消失。仅记录，不改变奖励或筛掉药对。
+        missing = {r.label for r in records["train"]} - {r.label for r in subset["train"]}
+        write_json(dest / "split_info.json", {
+            "excluded_group": k, "train": len(subset["train"]), "val": len(subset["val"]),
+            "missing_train_labels": sorted(missing),
+        })
+        print(f"reward-{k} train={len(subset['train'])} val={len(subset['val'])}", flush=True)
+        fit_predictor(config, dataset, fold, dest, device,
+                      make_loader(subset["train"], cache, settings, shuffle=True),
+                      make_loader(subset["val"], cache, settings), strategy=None)
+        saved = torch.load(dest / "best.pt", map_location="cpu", weights_only=True)
+        judge = MolBridge(**saved["model_args"])
+        judge.load_state_dict(saved["weights"])
+        judges.append(judge.to(device).requires_grad_(False).eval())
+
+    loaders = {key: grouped_loader(records[key], cache, settings, groups, shuffle=(key == "train"))
+               for key in ("train", "val")}
+    return fit_isolated_policy(config, judges, loaders, directory, device)
+
+
 def train_fold(config, dataset, fold, data_root, directory, device):
+    spec, settings = config["datasets"][dataset], config["training"]
+    folder = data_root / dataset / str(fold)
+    strategy = config.get("policy")
+    staged = strategy is not None and strategy.get("objective") == "isolated_reinforce"
+    validation_only = config.get("validation_only", False)
+    splits = ["train", "val", *spec["test_splits"]]
+    directory.mkdir()
+    write_json(directory / "split_hashes.json", split_hashes(folder, splits))
+    records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"])
+    masks = frozen = None
+    if staged:
+        policy, frozen = prepare_fixed_policy(config, dataset, fold, records, cache, directory, device)
+        frozen.update(policy_mode=strategy["mode"], policy_objective=strategy["objective"],
+                      seed=settings["seed"], sample_for_predictor=False)
+        # 策略选定后才读取测试药对。仅验证的运行会在独立重评时生成测试切法。
+        if not validation_only:
+            tests, test_cache = prepare_splits(data_root, folder, spec["test_splits"], spec["num_classes"])
+            records.update(tests)
+            cache.update(test_cache)
+        masks = {name: greedy_masks(policy, make_loader(rows, cache, settings), device)
+                 for name, rows in records.items()}
+        torch.save(masks, directory / "fixed_cuts.pt")
+        del policy
+        # 第三阶段复用基线训练流程，策略不再参与前向计算。
+        train_loader = fixed_loader(records["train"], cache, settings, masks["train"], shuffle=True)
+        valid_loader = fixed_loader(records["val"], cache, settings, masks["val"])
+        strategy = None
+    else:
+        train_loader = make_loader(records["train"], cache, settings, shuffle=True)
+        valid_loader = make_loader(records["val"], cache, settings)
+
+    selection = fit_predictor(config, dataset, fold, directory, device, train_loader, valid_loader,
+                              strategy=strategy, frozen=frozen)
+    if validation_only:
+        return {"val": selection}
+    return evaluate_checkpoint(directory / "best.pt", data_root, device, output_dir=directory, fixed_masks=masks)
+
+
+def fit_predictor(config, dataset, fold, directory, device, train_loader, valid_loader, *, strategy, frozen=None):
+    """/10 的奖励预测器和最终预测器都从头执行完整图基线的训练流程，后者另存冻结策略。"""
     spec = config["datasets"][dataset]
     settings = config["training"]
     model_args = {**config["model"], "num_classes": spec["num_classes"]}
     random.seed(settings["seed"])
     np.random.seed(settings["seed"])
     torch.manual_seed(settings["seed"])
-    folder = data_root / dataset / str(fold)
-    records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"])
-    train_loader = make_loader(records["train"], cache, settings, shuffle=True)
-    valid_loader = make_loader(records["val"], cache, settings)
     model = MolBridge(**model_args).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings["lr"], weight_decay=settings["weight_decay"])
-    strategy = config.get("policy")
     pretrain = strategy["pretrain_epochs"] if strategy is not None else 0
     mode = strategy.get("mode", "sequential") if strategy is not None else None
     two_stage = mode == "soft_then_hard"
@@ -295,9 +421,6 @@ def train_fold(config, dataset, fold, data_root, directory, device):
     if two_stage:
         policy = SingleBridgePolicy(**strategy["model"]).to(device)
     best_f1, best_epoch = -1.0, 0
-    directory.mkdir()
-    hashes = split_hashes(folder, ["train", "val", *spec["test_splits"]])
-    write_json(directory / "split_hashes.json", hashes)
     with (directory / "history.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
         columns = ["epoch", "lr", "train_loss", "val_loss", "val_accuracy", "val_macro_f1"]
@@ -390,6 +513,8 @@ def train_fold(config, dataset, fold, data_root, directory, device):
                     "test_splits": spec["test_splits"], "batch_size": settings["batch_size"],
                     "num_workers": settings["num_workers"],
                 }
+                if frozen is not None:
+                    saved.update(frozen)
                 if policy is not None:
                     saved.update(policy_mode=mode, policy_weights=policy.state_dict(), policy_args=strategy["model"],
                                  seed=settings["seed"], sample_for_predictor=sample_for_predictor,
@@ -402,12 +527,7 @@ def train_fold(config, dataset, fold, data_root, directory, device):
                 del saved
             if settings["patience"] and epoch - best_epoch >= settings["patience"]:
                 break
-    if config.get("validation_only", False):
-        # 学习率搜索期间只汇报验证结果，跨配置选定最佳权重后再单独测试。
-        return {"val": {"macro_f1": best_f1, "epoch": best_epoch}}
-    # 释放训练模型和优化器占用的显存，再加载验证集选中的权重。
-    del model, optimizer, policy, policy_optimizer, train_loader, valid_loader, cache
-    return evaluate_checkpoint(directory / "best.pt", data_root, device, output_dir=directory)
+    return {"macro_f1": best_f1, "epoch": best_epoch}
 
 
 def code_revision():
@@ -449,11 +569,16 @@ def train(config, dataset, folds, data_root, output_root, device):
         if sample_for_predictor and mode != "unified_softmax":
             raise ValueError("sample_for_predictor 仅用于 unified_softmax 策略")
         objective = strategy.get("objective", "reinforce")
-        if objective not in ("reinforce", "expected_immediate_reward", "discounted_reinforce"):
-            raise ValueError("policy.objective 可选 reinforce、expected_immediate_reward 或 discounted_reinforce")
-        if objective != "reinforce" and not sample_for_predictor:
+        if objective not in ("reinforce", "expected_immediate_reward", "discounted_reinforce", "isolated_reinforce"):
+            raise ValueError(f"未知 policy.objective: {objective}")
+        if objective == "isolated_reinforce":
+            if mode != "unified_softmax" or sample_for_predictor or pretrain:
+                raise ValueError("isolated_reinforce 要求 unified_softmax、sample_for_predictor=false、pretrain_epochs=0")
+            if type(strategy.get("reward_groups")) is not int or strategy["reward_groups"] < 2:
+                raise ValueError("reward_groups 必须是至少为 2 的整数")
+        elif objective != "reinforce" and not sample_for_predictor:
             raise ValueError(f"policy.objective={objective} 要求 unified_softmax 且 sample_for_predictor 为 true")
-        if objective == "discounted_reinforce":
+        if objective in ("discounted_reinforce", "isolated_reinforce"):
             discount = strategy.get("discount")
             if type(discount) not in (int, float) or not 0 <= discount <= 1:
                 raise ValueError("policy.discount 必须是 0 到 1 之间的数")

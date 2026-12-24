@@ -31,7 +31,10 @@ class PolicyTrainingTests(unittest.TestCase):
         for name in ("train", "val", "test"):
             (self.folder / f"{name}.csv").write_text(content)
         self.config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yml").read_text())
-        self.default_policy = self.config["policy"]
+        # /9 的训练协议作为历史回归用例，不随 /10 的默认训练方式一起改变。
+        self.default_policy = self.config["policy"].copy()
+        self.default_policy.pop("reward_groups")
+        self.default_policy.update(objective="discounted_reinforce", sample_for_predictor=True)
 
         # /1 的归档配置没有 mode，沿用旧入口验证兼容性。
         self.config["policy"] = {
