@@ -2,6 +2,7 @@
 
 import csv
 import json
+import sys
 import unittest
 from contextlib import redirect_stdout
 from copy import deepcopy
@@ -13,6 +14,7 @@ from unittest.mock import patch
 import torch
 import yaml
 
+from main import main
 from method.data import DrugPair, collate_pairs, make_loader, molecule_graph
 from method.fixed_cuts import fixed_loader, greedy_masks
 from method.isolated_reward import SideRewards, drug_groups, exclude_group, grouped_loader, isolated_path, reward_ids
@@ -264,3 +266,132 @@ class ThreeStageTests(unittest.TestCase):
             with self.subTest(key=key), patch.dict(self.cfg["policy"], {key: value}), self.assertRaises(ValueError):
                 self.run_training()
         self.assertFalse((self.root / "runs").exists())
+
+    def run_steps(self, steps, **options):
+        config = deepcopy(self.cfg)
+        config["stages"] = {"train": steps, **options}
+        root = self.root / "runs"
+        before = set(root.glob("*/fold-0"))
+        with redirect_stdout(StringIO()):
+            train(config, "Deng", [0], self.root / "data", root, "cpu", config_dir=self.root)
+        fold, = set(root.glob("*/fold-0")) - before
+        return fold
+
+    def test_separate_stages_match_end_to_end(self):
+        reference = self.run_steps([1, 2, 3])
+        first = self.run_steps([1])
+        self.assertFalse((first / "policy.pt").exists())
+        self.assertFalse((first / "best.pt").exists())
+        with patch("method.train.fit_predictor", side_effect=AssertionError("不能重训预测器")):
+            second = self.run_steps([2], reward={"checkpoint_dir": str(first)})
+        self.assertFalse((second / "best.pt").exists())
+        self.assertFalse((second / "fixed_cuts.pt").exists())
+        for name in ("reward_mask.json", "policy_history.csv"):
+            self.assertEqual((second / name).read_bytes(), (reference / name).read_bytes())
+        first.rename(self.root / "hidden")
+        with patch("method.train.fit_isolated_policy", side_effect=AssertionError("不能重训策略")):
+            third = self.run_steps([3], policy={"checkpoint": str(second / "policy.pt")})
+        self.assertFalse((third / "drug_groups.json").exists())
+        for name in ("history.csv", "test_predictions.csv", "test_cuts.jsonl", "test_controls.json", "metrics.json"):
+            self.assertEqual((third / name).read_bytes(), (reference / name).read_bytes())
+        split = torch.load(third / "best.pt", weights_only=True)
+        full = torch.load(reference / "best.pt", weights_only=True)
+        for name in ("weights", "policy_weights"):
+            torch.testing.assert_close(split.pop(name), full.pop(name), rtol=0, atol=0)
+        self.assertEqual(split, full)
+        torch.testing.assert_close(torch.load(third / "fixed_cuts.pt", weights_only=True),
+                                   torch.load(reference / "fixed_cuts.pt", weights_only=True), rtol=0, atol=0)
+
+        # 仅给出第三阶段权重和测试集，不能依赖训练、验证数据或前两阶段的文件。
+        for name in ("train", "val"):
+            (self.root / f"data/Deng/0/{name}.csv").unlink()
+        (second / "policy.pt").unlink()
+        result = self.run_steps([], predictor={"checkpoint": str((third / "best.pt").relative_to(self.root))})
+        self.assertEqual((result / "test_predictions.csv").read_bytes(), (third / "test_predictions.csv").read_bytes())
+        self.assertFalse((result / "history.csv").exists())
+
+    def test_shared_directory_and_incomplete_groups(self):
+        reward = {"checkpoint_dir": "shared"}
+        first = self.run_steps([1], reward={**reward, "groups": [0]})
+        root = self.root / "shared"
+        self.assertEqual(len(list(root.glob("reward-*"))), 1)
+        original = (root / "reward-0/best.pt").read_bytes()
+        self.assertFalse((first / "policy.pt").exists())
+        with self.assertRaises(FileExistsError):
+            self.run_steps([1], reward={**reward, "groups": [0]})
+        with self.assertRaisesRegex(FileNotFoundError, "reward-1"):
+            self.run_steps([2], reward=reward)
+        with self.assertRaisesRegex(ValueError, "training"):
+            self.run_steps([1], reward={**reward, "groups": [1], "lr": 0.1})
+        with patch("method.stages.drug_groups", side_effect=AssertionError("不能重新分组")):
+            self.run_steps([1], reward={**reward, "groups": [1, 2, 3, 4]})
+            combined = self.run_steps([2, 3], reward=reward)
+        self.assertEqual((root / "reward-0/best.pt").read_bytes(), original)
+        self.assertTrue((combined / "best.pt").exists())
+        self.assertFalse((combined / "reward-0").exists())
+        (root / "reward-1/best.pt").write_bytes(original)
+        with self.assertRaisesRegex(ValueError, "checkpoint_sha256"):
+            self.run_steps([2], reward=reward)
+        (root / "drug_groups.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "groups_sha256"):
+            self.run_steps([2], reward=reward)
+
+    def test_checkpoints_cannot_cross_splits(self):
+        first = self.run_steps([1, 2])
+        self.assertFalse((first / "best.pt").exists())
+        with (self.root / "data/Deng/0/train.csv").open("a") as stream:
+            stream.write("N,CO,1\n")
+        with self.assertRaisesRegex(ValueError, "training_hashes"):
+            self.run_steps([2], reward={"checkpoint_dir": str(first)})
+        with self.assertRaisesRegex(ValueError, "training_hashes"):
+            self.run_steps([3], policy={"checkpoint": str(first / "policy.pt")})
+
+    def test_stage_overrides_are_used_and_saved(self):
+        options = dict(reward={"lr": 0.003, "epochs": 1, "batch_size": 2},
+                       policy={"lr": 0.007, "epochs": 2, "batch_size": 3},
+                       predictor={"lr": 0.009, "epochs": 3, "batch_size": 5})
+        batches = []
+        def watch(net, loader, *args, **kwargs):
+            batches.append(loader.batch_size)
+            return train_epoch(net, loader, *args, **kwargs)
+
+        with patch("method.train.train_epoch", side_effect=watch), \
+                patch("method.train.isolated_epoch", wraps=isolated_epoch) as policy_epoch:
+            output = self.run_steps([1, 2, 3], **options)
+        self.assertEqual(batches, [2] * 5 + [5] * 3)
+        self.assertTrue(all(c.args[2].batch_size == 3 for c in policy_epoch.call_args_list))
+        effective = yaml.safe_load((output.parent / "config.yml").read_text())["stages"]
+        for name, path in zip(options, ("reward-0/history.csv", "policy_history.csv", "history.csv")):
+            with (output / path).open() as f:
+                history = list(csv.DictReader(f))
+            self.assertEqual(float(history[0]["lr"]), options[name]["lr"])
+            self.assertEqual(len(history), options[name]["epochs"])
+            for k, v in options[name].items():
+                self.assertEqual(effective[name][k], v)
+
+    def test_invalid_dependencies_before_run_creation(self):
+        for steps, changes in [([2], {}), ([2, 3], {}), ([3], {}), ([], {}), ([2, 1], {}),
+                               ([1], {"reward": {"groups": [1, 1]}}), ([1], {"reward": {"groups": [5]}}),
+                               ([1, 2], {"reward": {"groups": [0]}}), ([1], {"reward": {"lr": -1}}),
+                               ([1, 2], {"policy": {"batch_size": 0}}), ([1, 2, 3], {"predictor": {"epochs": 0}})]:
+            with self.subTest(steps=steps, changes=changes), self.assertRaises(ValueError):
+                self.run_steps(steps, **changes)
+        self.assertFalse((self.root / "runs").exists())
+
+    def test_cli_overrides_and_fold_template(self):
+        config = self.root / "in.yml"
+        self.cfg.update(data_root="data", output_root="runs")
+        self.cfg["stages"]["reward"]["checkpoint_dir"] = "shared/fold-{fold}"
+        config.write_text(yaml.safe_dump(self.cfg))
+        command = ["main.py", "--config", str(config), "--device", "cpu", "--fold", "0",
+                   "--stages", "1", "--reward-groups", "3"]
+        with patch.object(sys, "argv", command), redirect_stdout(StringIO()):
+            main()
+        self.assertTrue((self.root / "shared/fold-0/reward-3/best.pt").is_file())
+        path, = (self.root / "runs").glob("*/config.yml")
+        stages = yaml.safe_load(path.read_text())["stages"]
+        self.assertEqual(stages["train"], [1])
+        self.assertEqual(stages["reward"]["groups"], [3])
+        self.assertEqual(stages["policy"]["lr"], self.cfg["policy"]["lr"])
+        self.assertEqual(stages["reward"]["epochs"], self.cfg["training"]["epochs"])
+        self.assertFalse(list(path.parent.rglob("policy.pt")))

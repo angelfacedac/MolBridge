@@ -21,9 +21,12 @@ from .data import make_loader, prepare_molecule_cache, read_pairs
 from .discounted_reward import discounted_reward_loss
 from .expected_reward import expected_reward_loss
 from .fixed_cuts import fixed_loader, greedy_masks
-from .isolated_reward import drug_groups, exclude_group, grouped_loader, isolated_path, reward_ids
+from .isolated_reward import exclude_group, grouped_loader, isolated_path, reward_ids
 from .metrics import batch_loss, score_predictions, write_predictions
 from .model import MolBridge, assemble_pair
+from .stages import (
+    check_context, load_policy, load_rewards, resolve_stages, reward_partition, sha256, stage_config, stage_path,
+)
 from .policy import BridgePolicy, SingleBridgePolicy, UnifiedBridgePolicy
 
 
@@ -212,9 +215,13 @@ def prepare_splits(data_root, folder, splits, num_classes):
     return records, prepare_molecule_cache(data_root, smiles)
 
 
-def evaluate_checkpoint(path, data_root, device, *, output_dir=None, fixed_masks=None):
+def evaluate_checkpoint(path, data_root, device, *, output_dir=None, fixed_masks=None, expected=None):
     # 同一个入口用于训练结束时测试和日后重新评分，输出行序与原 CSV 对齐。
     saved = torch.load(path, map_location="cpu", weights_only=True)
+    if expected is not None:
+        check_context(saved, expected, path)
+        if "weights" not in saved:
+            raise ValueError(f"仅测试需要第三阶段的 best.pt，当前文件为 {path}")
     folder = data_root / saved["dataset"] / str(saved["fold"])
     hashes = split_hashes(folder, saved["test_splits"])
     # 先核验全部测试文件，避免较晚的划分核验失败时留下前一划分的输出。
@@ -288,19 +295,19 @@ def isolated_epoch(policy, judges, loader, device, strategy, clip_norm, optimize
     return (total / len(loader.dataset)).tolist()
 
 
-def fit_isolated_policy(config, judges, loaders, directory, device):
+def fit_isolated_policy(config, judges, loaders, directory, device, context):
     """只用贪心路径的最终收益选策略，不让采样收益或首步折扣收益参与选模。"""
     settings, strategy = config["training"], config["policy"]
     torch.manual_seed(settings["seed"])
     policy = UnifiedBridgePolicy(**strategy["model"]).to(device)
-    optimizer = torch.optim.AdamW(policy.parameters(), lr=strategy["lr"], weight_decay=settings["weight_decay"])
+    optimizer = torch.optim.AdamW(policy.parameters(), lr=settings["lr"], weight_decay=settings["weight_decay"])
     best, best_epoch = -math.inf, 0
     with (directory / "policy_history.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
         writer.writerow(["epoch", "lr", "sample_reward", "sample_cuts", "sample_return", "sample_cut_rate",
                          "val_reward", "val_cuts", "val_cut_rate"])
         for epoch in range(1, settings["epochs"] + 1):
-            lr = set_learning_rate(optimizer, epoch, strategy["lr"], settings["epochs"], settings["warmup_epochs"])
+            lr = set_learning_rate(optimizer, epoch, settings["lr"], settings["epochs"], settings["warmup_epochs"])
             sampled = isolated_epoch(policy, judges, loaders["train"], device, strategy, settings["clip_norm"], optimizer)
             reward, cuts, _, rate = isolated_epoch(
                 policy, judges, loaders["val"], device, strategy, settings["clip_norm"]
@@ -313,45 +320,45 @@ def fit_isolated_policy(config, judges, loaders, directory, device):
             if reward > best:
                 best, best_epoch = reward, epoch
                 temporary = directory / "policy.tmp"
-                torch.save({"policy_weights": policy.state_dict(), "policy_args": strategy["model"],
+                torch.save({**context, "policy_mode": strategy["mode"], "policy_objective": strategy["objective"],
+                            "policy_weights": policy.state_dict(), "policy_args": strategy["model"],
                             "policy_epoch": epoch, "val_reward": reward}, temporary)
                 temporary.replace(directory / "policy.pt")
             if settings["patience"] and epoch - best_epoch >= settings["patience"]:
                 break
-    saved = torch.load(directory / "policy.pt", map_location="cpu", weights_only=True)
-    policy.load_state_dict(saved["policy_weights"])
-    return policy.requires_grad_(False).eval(), saved
+    return {"epoch": best_epoch, "val_reward": best}
 
 
-def prepare_fixed_policy(config, dataset, fold, records, cache, directory, device):
-    """先独立训练每个分组的奖励预测器，再将全部预测器冻结供强化学习使用。"""
-    settings, strategy = config["training"], config["policy"]
-    count = strategy["reward_groups"]
-    groups = drug_groups(records["train"], records["val"], settings["seed"], count)
-    write_json(directory / "drug_groups.json", groups)
-    judges, seen_labels = [], []
-    for k in range(count):
+def fit_rewards(config, dataset, fold, records, cache, groups, root, directory, device):
+    """第一阶段。每个进程只写自己的组，完成选模后才发布 split_info.json。"""
+    settings = config["training"]
+    labels = set(range(config["datasets"][dataset]["num_classes"]))
+    results = {}
+    for k in config["stages"]["reward"]["groups"]:
         subset = {key: exclude_group(records[key], groups, k) for key in ("train", "val")}
         if not subset["train"] or not subset["val"]:
             raise ValueError(f"排除药物组 {k} 后训练集或验证集为空")
-        dest = directory / f"reward-{k}"
-        dest.mkdir()
-        # 只用该预测器实际训练过的类别决定两侧奖励是否有效。
-        seen_labels.append({r.label for r in subset["train"]})
-        missing = set(range(config["datasets"][dataset]["num_classes"])) - seen_labels[k]
-        write_json(dest / "split_info.json", {
+        dest = root / f"reward-{k}"
+        dest.mkdir()  # 同一组已启动或已完成时，拒绝覆盖。
+        print(f"reward-{k} train={len(subset['train'])} val={len(subset['val'])} output={dest}", flush=True)
+        results[dest.name] = fit_predictor(
+            config, dataset, fold, dest, device,
+            make_loader(subset["train"], cache, settings, shuffle=True),
+            make_loader(subset["val"], cache, settings), strategy=None,
+        )
+        write_json(dest / "split_info.tmp", {
             "excluded_group": k, "train": len(subset["train"]), "val": len(subset["val"]),
-            "missing_train_labels": sorted(missing),
+            "missing_train_labels": sorted(labels - {r.label for r in subset["train"]}),
+            "plan_sha256": sha256(root / "reward_plan.json"), "checkpoint_sha256": sha256(dest / "best.pt"),
+            "run": str(directory.parent.resolve()),
         })
-        print(f"reward-{k} train={len(subset['train'])} val={len(subset['val'])}", flush=True)
-        fit_predictor(config, dataset, fold, dest, device,
-                      make_loader(subset["train"], cache, settings, shuffle=True),
-                      make_loader(subset["val"], cache, settings), strategy=None)
-        saved = torch.load(dest / "best.pt", map_location="cpu", weights_only=True)
-        judge = MolBridge(**saved["model_args"])
-        judge.load_state_dict(saved["weights"])
-        judges.append(judge.to(device).requires_grad_(False).eval())
+        (dest / "split_info.tmp").replace(dest / "split_info.json")
+    return results
 
+
+def train_policy_stage(config, records, cache, groups, root, directory, device, context):
+    """第二阶段。从第一阶段目录恢复各组预测器和奖励掩码，仅更新策略。"""
+    judges, seen_labels = load_rewards(root, config["policy"]["reward_groups"], device, records["train"], groups)
     loaders, mask_stats = {}, {}
     for key in ("train", "val"):
         ids = reward_ids(records[key], groups, seen_labels)
@@ -359,48 +366,85 @@ def prepare_fixed_policy(config, dataset, fold, records, cache, directory, devic
             "masked_sides": sum(pair.count(-1) for pair in ids),
             "both_masked_pairs": ids.count((-1, -1)),
         }
-        loaders[key] = grouped_loader(records[key], cache, settings, ids, shuffle=(key == "train"))
+        loaders[key] = grouped_loader(records[key], cache, config["training"], ids, shuffle=(key == "train"))
     write_json(directory / "reward_mask.json", mask_stats)
-    return fit_isolated_policy(config, judges, loaders, directory, device)
+    return fit_isolated_policy(config, judges, loaders, directory, device, context)
+
+
+def train_stages(config, dataset, fold, data_root, directory, device):
+    """只执行选定的阶段。拆开或连续执行均通过同一份入选权重交接。"""
+    stages = config["stages"]
+    steps = stages["train"]
+    if not steps:
+        path = stage_path(stages["predictor"]["checkpoint"], fold)
+        expected = dict(dataset=dataset, fold=fold, policy_objective="isolated_reinforce")
+        return evaluate_checkpoint(path, data_root, device, output_dir=directory, expected=expected)
+
+    spec = config["datasets"][dataset]
+    folder = data_root / dataset / str(fold)
+    hashes = split_hashes(folder, ("train", "val"))
+    context = dict(dataset=dataset, fold=fold, num_classes=spec["num_classes"], training_hashes=hashes)
+    write_json(directory / "split_hashes.json", hashes)
+    records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"])
+
+    if steps[0] <= 2:
+        reward_cfg = stage_config(config, "reward")
+        external = stages["reward"]["checkpoint_dir"]
+        root = stage_path(external, fold) if external else directory
+        groups = reward_partition(root, context, records, reward_cfg, create=1 in steps)
+        if 1 in steps:
+            results = fit_rewards(reward_cfg, dataset, fold, records, cache, groups, root, directory, device)
+            if steps[-1] == 1:
+                return results
+        selection = train_policy_stage(
+            stage_config(config, "policy"), records, cache, groups, root, directory, device, context,
+        )
+        if steps[-1] == 2:
+            return {"policy": selection}
+
+    # 第三阶段。只依赖入选的策略，预测器仍从头训练。
+    path = directory / "policy.pt" if 2 in steps else stage_path(stages["policy"]["checkpoint"], fold)
+    policy, frozen = load_policy(path, context, device)
+    config = stage_config(config, "predictor")
+    settings = config["training"]
+    frozen.update(seed=settings["seed"], sample_for_predictor=False)
+    write_json(directory / "split_hashes.json", {**hashes, **split_hashes(folder, spec["test_splits"])})
+    if not config.get("validation_only"):
+        tests, test_cache = prepare_splits(data_root, folder, spec["test_splits"], spec["num_classes"])
+        records.update(tests)
+        cache.update(test_cache)
+    masks = {name: greedy_masks(policy, make_loader(rows, cache, settings), device)
+             for name, rows in records.items()}
+    torch.save(masks, directory / "fixed_cuts.pt")
+    del policy
+    selection = fit_predictor(
+        config, dataset, fold, directory, device,
+        fixed_loader(records["train"], cache, settings, masks["train"], shuffle=True),
+        fixed_loader(records["val"], cache, settings, masks["val"]), strategy=None, frozen=frozen,
+    )
+    if config.get("validation_only"):
+        return {"val": selection}
+    return evaluate_checkpoint(directory / "best.pt", data_root, device, output_dir=directory, fixed_masks=masks)
 
 
 def train_fold(config, dataset, fold, data_root, directory, device):
+    directory.mkdir()
+    strategy = config.get("policy")
+    if strategy and strategy.get("objective") == "isolated_reinforce":
+        return train_stages(config, dataset, fold, data_root, directory, device)
+
     spec, settings = config["datasets"][dataset], config["training"]
     folder = data_root / dataset / str(fold)
-    strategy = config.get("policy")
-    staged = strategy is not None and strategy.get("objective") == "isolated_reinforce"
-    validation_only = config.get("validation_only", False)
-    splits = ["train", "val", *spec["test_splits"]]
-    directory.mkdir()
-    write_json(directory / "split_hashes.json", split_hashes(folder, splits))
+    write_json(directory / "split_hashes.json", split_hashes(folder, ["train", "val", *spec["test_splits"]]))
     records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"])
-    masks = frozen = None
-    if staged:
-        policy, frozen = prepare_fixed_policy(config, dataset, fold, records, cache, directory, device)
-        frozen.update(policy_mode=strategy["mode"], policy_objective=strategy["objective"],
-                      seed=settings["seed"], sample_for_predictor=False)
-        # 策略选定后才读取测试药对。仅验证的运行会在独立重评时生成测试切法。
-        if not validation_only:
-            tests, test_cache = prepare_splits(data_root, folder, spec["test_splits"], spec["num_classes"])
-            records.update(tests)
-            cache.update(test_cache)
-        masks = {name: greedy_masks(policy, make_loader(rows, cache, settings), device)
-                 for name, rows in records.items()}
-        torch.save(masks, directory / "fixed_cuts.pt")
-        del policy
-        # 第三阶段复用基线训练流程，策略不再参与前向计算。
-        train_loader = fixed_loader(records["train"], cache, settings, masks["train"], shuffle=True)
-        valid_loader = fixed_loader(records["val"], cache, settings, masks["val"])
-        strategy = None
-    else:
-        train_loader = make_loader(records["train"], cache, settings, shuffle=True)
-        valid_loader = make_loader(records["val"], cache, settings)
-
-    selection = fit_predictor(config, dataset, fold, directory, device, train_loader, valid_loader,
-                              strategy=strategy, frozen=frozen)
-    if validation_only:
+    selection = fit_predictor(
+        config, dataset, fold, directory, device,
+        make_loader(records["train"], cache, settings, shuffle=True),
+        make_loader(records["val"], cache, settings), strategy=strategy,
+    )
+    if config.get("validation_only"):
         return {"val": selection}
-    return evaluate_checkpoint(directory / "best.pt", data_root, device, output_dir=directory, fixed_masks=masks)
+    return evaluate_checkpoint(directory / "best.pt", data_root, device, output_dir=directory)
 
 
 def fit_predictor(config, dataset, fold, directory, device, train_loader, valid_loader, *, strategy, frozen=None):
@@ -550,7 +594,7 @@ def code_revision():
         return None
 
 
-def train(config, dataset, folds, data_root, output_root, device):
+def train(config, dataset, folds, data_root, output_root, device, *, config_dir=None):
     settings = config["training"]
     if settings["epochs"] < 1 or settings["batch_size"] < 1 or settings["patience"] < 0:
         raise ValueError("epochs 和 batch_size 必须为正数，patience 必须为非负数。")
@@ -560,6 +604,9 @@ def train(config, dataset, folds, data_root, output_root, device):
             or settings["lr"] <= 0 or settings["weight_decay"] < 0 or settings["clip_norm"] <= 0):
         raise ValueError("lr 和 clip_norm 必须为有限正数，weight_decay 必须为有限非负数。")
     strategy = config.get("policy")
+    steps = config.get("stages", {}).get("train", [1, 2, 3])
+    if steps != [1, 2, 3] and (strategy or {}).get("objective") != "isolated_reinforce":
+        raise ValueError("分阶段执行要求 policy.objective 为 isolated_reinforce")
     if strategy is not None:
         if config["model"].get("use_learned_graph", True) or config["model"].get("pair_readout") != "concat":
             raise ValueError("删桥实验要求关闭学习图并采用 concat 读出")
@@ -595,13 +642,16 @@ def train(config, dataset, folds, data_root, output_root, device):
             raise ValueError("positive_reward_scale 必须为有限正数")
         if mode != "sequential" and scale != 1.0:
             raise ValueError("只有 sequential 策略支持调整 positive_reward_scale")
+        if objective == "isolated_reinforce":
+            config = {**config, "stages": resolve_stages(config, folds, config_dir or Path.cwd())}
         with torch.random.fork_rng(devices=[]):
             if mode == "soft_then_hard":
                 if pretrain <= settings["warmup_epochs"]:
                     raise ValueError("软删边预训练轮数必须大于预热轮数")
                 if "max_cuts" in strategy["model"]:
                     raise ValueError("单桥策略每个有桥的药对固定切一条，请移除 max_cuts")
-            POLICY_TYPES[mode](**strategy["model"])
+            if objective != "isolated_reinforce" or 2 in config["stages"]["train"]:
+                POLICY_TYPES[mode](**strategy["model"])
     device = torch.device(device)
     if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())

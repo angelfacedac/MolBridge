@@ -35,6 +35,27 @@ policy:
     ffn_dim: 256
     num_layers: 2
 
+# /10 按顺序选择阶段。空列表表示只评估 predictor.checkpoint。
+# lr、epochs、batch_size、warmup_epochs 留空时继承 training，策略学习率继承 policy.lr。
+stages:
+  train: [1, 2, 3]
+  reward:
+    checkpoint_dir: null  # 第一阶段写入，跳过第一阶段时从这里读取
+    groups: null  # 默认训练全部组；并行时每个进程指定一组，如 [0]
+    lr: null
+    epochs: null
+    batch_size: null
+  policy:
+    checkpoint: null  # 只训练第三阶段时填写 policy.pt
+    lr: null
+    epochs: null
+    batch_size: null
+  predictor:
+    checkpoint: null  # 仅测试时填写第三阶段的 best.pt
+    lr: null
+    epochs: null
+    batch_size: null
+
 training:
   seed: 42
   # 保留完整分子后，一个 batch 的显存取决于其中最长药对。

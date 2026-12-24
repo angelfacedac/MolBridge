@@ -38,6 +38,7 @@ MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 C
 | 桥边打分、软删边与硬删边 | [policy.py](method/policy.py) |
 | 分块试删与逐步期望收益 | [expected_reward.py](method/expected_reward.py) |
 | 采样路径的逐步评分与折扣累计收益 | [discounted_reward.py](method/discounted_reward.py) |
+| /10 阶段配置与权重复用 | [stages.py](method/stages.py) |
 | /10 药物分组优化 | [reward_groups.py](method/reward_groups.py) |
 | /10 单侧奖励与掩码 | [isolated_reward.py](method/isolated_reward.py) |
 | /10 缓存贪心切法与固定输入 | [fixed_cuts.py](method/fixed_cuts.py) |
@@ -67,6 +68,44 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt --device cpu
 在原运行目录旁重评时，默认读取 `run.json` 记录的数据目录。移动数据后可以用 `--config` 指定新位置。权重旁有 `split_hashes.json` 时，程序会先核验全部测试文件。单独复制的权重也可通过配置指定数据，实际读取的 SHA-256 会写入 `metrics.json`。
 
 ## /10 的三阶段训练
+
+### 如何分阶段运行
+
+`stages.train` 控制本次执行哪些阶段。默认 `[1, 2, 3]` 从头训练。跳过某个阶段时，直接读取它已经选好的权重。每个要训练的网络都独立初始化，不续训旧优化器。
+
+| `stages.train` | 本次执行 | 需要的输入 |
+|---|---|---|
+| `[1]` | 训练全部或指定组的奖励预测器 | 无 |
+| `[1, 2]` | 训练全部奖励预测器和策略 | 无 |
+| `[1, 2, 3]` | 训练三个阶段 | 无 |
+| `[2]` 或 `[2, 3]` | 训练策略，可继续训练最终预测器 | `stages.reward.checkpoint_dir` 指向第一阶段目录 |
+| `[3]` | 固定策略，从头训练最终预测器 | `stages.policy.checkpoint` 指向第二阶段的 `policy.pt` |
+| `[]` | 只评估测试集 | `stages.predictor.checkpoint` 指向第三阶段的 `best.pt`，关闭 `validation_only` |
+
+**并行训练第一阶段。** 每个进程指定不同组号，使用同一个新目录。下例分别启动前两组，其余组同理。只传 `--stages 1` 时默认单进程依次训练全部组。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python main.py --fold 0 --stages 1 --reward-groups 0 --reward-dir runs/deng0-rewards &
+CUDA_VISIBLE_DEVICES=3 python main.py --fold 0 --stages 1 --reward-groups 1 --reward-dir runs/deng0-rewards &
+wait
+```
+
+共享目录保存 `reward_plan.json`、`drug_groups.json` 和各自的 `reward-k/`。只在生成分组时加锁，已存在的组目录不会被覆盖。各进程的生效配置和运行记录保存在各自的运行目录。未指定共享目录时，第一阶段写入本次运行的 `fold-0/`。
+
+**复用权重。** 等所有组完成后，第二阶段会核对数据划分、分组、缺失类别和权重校验值。第三阶段只需要 `policy.pt` 和当前数据。以下命令按需单独使用，将路径换成实际运行目录。
+
+```bash
+python main.py --fold 0 --stages 2 --reward-dir runs/deng0-rewards
+python main.py --fold 0 --stages 2 3 --reward-dir runs/deng0-rewards
+python main.py --fold 0 --stages 3 --policy-checkpoint runs/policy-run/fold-0/policy.pt
+python main.py --evaluate runs/predictor-run/fold-0/best.pt
+```
+
+配置中的相对路径以配置文件所在目录为准，命令行路径以当前工作目录为准。单折权重请指定 `--fold 0` 等对应折号。多折路径用 `fold-{fold}` 区分各折。命令行覆盖值和展开后的阶段参数一并保存到本次运行的 `config.yml`。
+
+各阶段可分别设置 `lr`、`epochs`、`batch_size` 和 `warmup_epochs`。留空时继承 `training`，策略的学习率继承 `policy.lr`。例如仅搜索策略学习率时，设置 `stages.train: [2]` 并调整 `stages.policy.lr` 即可。第一、二阶段只读取训练集和验证集，不进行测试评估。
+
+### 每个阶段如何训练
 
 用 `python main.py --dataset Deng --fold 0` 运行第 0 折。按 CSV 中的 SMILES 标识药物，保留输入顺序。每个网络独立初始化，默认各训练 200 轮，使用 C24 的 seed 42、batch size 512、AdamW、5 轮预热和余弦衰减。预测器和策略的峰值学习率分别由 `training.lr` 和 `policy.lr` 控制。
 

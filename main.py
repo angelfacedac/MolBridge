@@ -17,10 +17,27 @@ def main():
     parser.add_argument("--fold", nargs="+", type=int, help="只训练指定折，如 --fold 0 1")
     parser.add_argument("--device", help="auto、cpu 或 cuda:0")
     parser.add_argument("--evaluate", type=Path, metavar="BEST_PT", help="从权重重算测试指标")
+    parser.add_argument("--stages", nargs="+", type=int, help="/10 本次训练的阶段，如 2 3")
+    parser.add_argument("--reward-groups", nargs="+", type=int, help="第一阶段要训练的组号，如 0")
+    parser.add_argument("--reward-dir", type=Path, help="第一阶段共享输出目录或第二阶段输入目录")
+    parser.add_argument("--policy-checkpoint", type=Path, help="第三阶段使用的 policy.pt")
     args = parser.parse_args()
     config_path = args.config or Path(__file__).with_name("config.yml")
     with config_path.open(encoding="utf-8") as stream:
         config = yaml.safe_load(stream)
+
+    if any(v is not None for v in (args.stages, args.reward_groups, args.reward_dir, args.policy_checkpoint)):
+        if args.evaluate or (config.get("policy") or {}).get("objective") != "isolated_reinforce":
+            parser.error("分阶段参数只用于 /10 训练，不能和 --evaluate 混用")
+        stages = config.setdefault("stages", {})
+        if args.stages is not None:
+            stages["train"] = args.stages
+        if args.reward_groups is not None:
+            stages.setdefault("reward", {})["groups"] = args.reward_groups
+        if args.reward_dir is not None:
+            stages.setdefault("reward", {})["checkpoint_dir"] = str(args.reward_dir.resolve())
+        if args.policy_checkpoint is not None:
+            stages.setdefault("policy", {})["checkpoint"] = str(args.policy_checkpoint.resolve())
 
     data_root = (config_path.parent / config["data_root"]).resolve()
     device_name = args.device or config["device"]
@@ -46,7 +63,7 @@ def main():
     if len(set(folds)) != len(folds) or any(f not in config["datasets"][dataset]["folds"] for f in folds):
         parser.error("折号重复或超出当前数据集的范围。")
     output_root = (config_path.parent / config["output_root"]).resolve()
-    train(config, dataset, folds, data_root, output_root, device)
+    train(config, dataset, folds, data_root, output_root, device, config_dir=config_path.parent)
 
 
 if __name__ == "__main__":
