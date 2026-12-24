@@ -16,6 +16,12 @@ class PairGraph(NamedTuple):
     padding: Tensor
     flat_atom: Tensor
 
+    def select(self, rows: Tensor) -> "PairGraph":
+        """按药对取图，允许重复。真实原子索引按取出后的顺序重建。"""
+        padding = self.padding[rows]
+        flat = (~padding).flatten().nonzero(as_tuple=True)[0]
+        return PairGraph(self.features[rows], self.bonds[rows], padding, flat)
+
 
 def assemble_pair(pairs: DrugPairBatch) -> PairGraph:
     """从紧凑批次直接生成 C24 的稠密输入，并返回真实原子的扁平索引。"""

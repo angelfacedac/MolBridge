@@ -12,6 +12,12 @@ from .data import ATOM_DIM, DrugPairBatch
 from .model import GraphRefinementBlock, PairGraph, atom_encoder, multiscale_features
 
 
+class BridgeInputs(NamedTuple):
+    """并行路径只需引用原药对的分界和候选桥边。"""
+    left_lengths: Tensor
+    bridges: Tensor
+
+
 class Rollout(NamedTuple):
     graph: PairGraph
     removed: Tensor    # [药对数, 候选数]，与 batch.bridges 一一对应。
@@ -52,7 +58,7 @@ class BridgeScorer(nn.Module):
         )
         self.edge = scoring_mlp(3 * hidden_dim, hidden_dim)
 
-    def encode(self, batch: DrugPairBatch, graph: PairGraph) -> tuple[Tensor, Tensor, Tensor]:
+    def encode(self, batch: DrugPairBatch | BridgeInputs, graph: PairGraph) -> tuple[Tensor, Tensor, Tensor]:
         atoms = multiscale_features(self.atom_encoder(graph.features), graph.bonds, self.blocks, graph.flat_atom)
         split = batch.left_lengths[:, None]
         left = torch.arange(atoms.size(1), device=atoms.device) < split
@@ -78,7 +84,7 @@ class BridgePolicy(BridgeScorer):
         self.max_cuts = max_cuts
         self.stop = scoring_mlp(2 * hidden_dim + 1, hidden_dim)
 
-    def scores(self, batch: DrugPairBatch, graph: PairGraph, step: int) -> tuple[Tensor, Tensor]:
+    def scores(self, batch: DrugPairBatch | BridgeInputs, graph: PairGraph, step: int) -> tuple[Tensor, Tensor]:
         g_a, g_b, edge_logits = self.encode(batch, graph)
         if self.max_cuts is None:
             # /12 的每个活跃药对都已删 step 条，分母只数该药对两侧的初始桥边。

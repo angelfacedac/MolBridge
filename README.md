@@ -2,6 +2,39 @@
 
 MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 CSV 的列名为 `smile_1,smile_2,label`，标签从 0 开始。内置 Deng、Ryu 及 inductive 划分，数据位于根目录的 `data/`。
 
+## /13 同一药对并行采样，只用最终切分收益训练策略
+
+在项目根目录复制 `config.yml` 为 `opt13.yml`，在原有的 `policy` 下修改以下字段。保留 `objective: isolated_reinforce` 和其余模型参数。
+
+```yaml
+policy:
+  estimator: rloo
+  rloo_k: 16
+  lr: 0.0005
+  model:
+    max_cuts: null
+```
+
+第一阶段复用 /10 的 5 个冻结奖励预测器。将下面的奖励目录换成包含 `reward_plan.json` 和各组权重的目录。只训练策略时执行第一条，第三阶段从入选的策略权重开始。
+
+```bash
+python main.py --config opt13.yml --fold 0 --stages 2 --reward-dir runs/deng0-rewards
+python main.py --config opt13.yml --fold 0 --stages 3 --policy-checkpoint runs/policy-run/fold-0/policy.pt
+```
+
+- 每批仍按药对计数。每个药对独立采样 K 条路径（`policy.rloo_k` 默认 16，至少 2）。首步共用动作分布，后续每步只给仍在决策的路径打分。每条路径可随时 STOP，也可删光桥边。
+- 每侧只对最终切法打分，同一药对相同的单侧切法只算一次。每条路径的优势等于它的奖励减去其余 K−1 条路径的平均奖励。所有路径均参与更新，动作对数概率沿路径求和，含主动 STOP。无中间奖励和折扣。
+- 验证集每个药对只贪心切分一次，按平均最终奖励 `val_reward` 选策略。第三阶段同 /12。使用 /10、/12 的旧配置时，省略 `estimator` 仍使用原来的折扣累计回报。
+
+`policy_history.csv` 中，`sample_reward`、`sample_cuts`、`sample_cut_rate` 先在每个药对的 K 条路径上取均值，再按药对平均。另记录以下指标。
+
+| 字段 | 含义 |
+|---|---|
+| `sample_unique_graphs` | 每个药对平均得到多少种删边集合，删边顺序不影响计数 |
+| `sample_reward_std` | 每个药对 K 个奖励的总体标准差，再按药对平均 |
+| `sample_advantage_rate` | 至少一条路径优势非零的训练药对比例 |
+| `val_stop_rate_if_eligible` | 初始有桥边的验证药对中，主动 STOP 的比例，含第一步就停止 |
+
 ## /12 让策略决定删多少条桥边
 
 复用 /10 第一阶段的 5 个冻结奖励预测器和药物分组。在项目根目录复制一份 `config.yml` 为 `opt12.yml`，将 `policy.model.max_cuts` 设为 `null`，`policy.lr` 设为 `0.0005`。保留预测器学习率 `training.lr: 0.005`。下面的目录应包含 `reward_plan.json`、`drug_groups.json` 和五个 `reward-k/`。
@@ -68,6 +101,7 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt
 | 采样路径的逐步评分与折扣累计收益 | [discounted_reward.py](method/discounted_reward.py) |
 | /10 阶段配置与权重复用 | [stages.py](method/stages.py) |
 | /10 药物分组优化 | [reward_groups.py](method/reward_groups.py) |
+| /13 批量采样与 RLOO 更新 | [rloo.py](method/rloo.py) |
 | /10 单侧奖励与掩码 | [isolated_reward.py](method/isolated_reward.py) |
 | /10 缓存贪心切法与固定输入 | [fixed_cuts.py](method/fixed_cuts.py) |
 | 推理对照与切分统计 | [cut_analysis.py](method/cut_analysis.py) |
@@ -95,7 +129,7 @@ python main.py --evaluate runs/<运行目录>/fold-0/best.pt --device cpu
 
 在原运行目录旁重评时，默认读取 `run.json` 记录的数据目录。移动数据后可以用 `--config` 指定新位置。权重旁有 `split_hashes.json` 时，程序会先核验全部测试文件。单独复制的权重也可通过配置指定数据，实际读取的 SHA-256 会写入 `metrics.json`。
 
-## /10 和 /12 的三阶段训练
+## /10、/12 和 /13 的三阶段训练
 
 ### 如何分阶段运行
 
@@ -148,7 +182,7 @@ python main.py --evaluate runs/predictor-run/fold-0/best.pt
 
    训练和验证第 k 个预测器时，排除任一侧属于第 k 组的药对。各自按验证 Macro-F1 选权重并冻结。分组见 `drug_groups.json`，各组的训练曲线、权重和缺失类别见 `reward-k/`。
 
-2. **只训练策略。** 策略看到药对两侧当前的切法。评价 A 时，把 A 的切分图和 B 的完整图交给没见过 A 的预测器，计算完整图与单侧切分图的交叉熵之差。评价 B 时同理。若某侧预测器训练时没见过目标类别，只将该侧收益置零。两侧收益直接相加，沿用 /9 的折扣累计收益。训练和验证均按各预测器的训练标签生成掩码，屏蔽侧数和双侧屏蔽药对数见 `reward_mask.json`。掩码不参与动作选择。
+2. **只训练策略。** 策略看到药对两侧当前的切法。评价 A 时，把 A 的切分图和 B 的完整图交给没见过 A 的预测器，计算完整图与单侧切分图的交叉熵之差。评价 B 时同理。若某侧预测器训练时没见过目标类别，只将该侧收益置零。两侧收益直接相加。/10、/12 沿用 /9 的折扣累计收益，/13 只比较最终收益。训练和验证均按各预测器的训练标签生成掩码，屏蔽侧数和双侧屏蔽药对数见 `reward_mask.json`。掩码不参与动作选择。
 
    训练采样，验证贪心，按验证集平均最终收益 `val_reward` 选出 `policy.pt`，同分保留首次。`policy_history.csv` 同时记录采样与验证时的删边数和删边率。
 

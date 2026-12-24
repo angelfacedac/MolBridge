@@ -25,13 +25,15 @@ policy:
   mode: unified_softmax  # STOP 和两侧剩余桥边一起做 Softmax。
   objective: isolated_reinforce  # 先训练奖励预测器，再单独学习策略，最后固定切法训练新预测器。
   reward_groups: 5  # 每组一个预测器，训练和选模都排除本组药物。
-  discount: 0.9
+  estimator: discounted  # /13 改为 rloo，同时设 max_cuts: null 和策略 lr: 0.0005。
+  rloo_k: 16  # /13 每个药对并行采样的路径数，至少 2。验证和推理只贪心切分一次。
+  discount: 0.9  # 仅用于折扣累计回报，RLOO 只比较最终图。
   sample_for_predictor: false  # 只有强化学习训练时采样。
   pretrain_epochs: 0  # 不做联合预训练。
   positive_reward_scale: 1.0  # 不放大正收益。
   lr: 0.002
   model:
-    max_cuts: 4  # /12 设为 null，按药对初始桥边数计算进度，直到 STOP 或无桥可删。
+    max_cuts: 4  # /12 和 /13 设为 null，按药对初始桥边数计算进度，直到 STOP 或无桥可删。
     hidden_dim: 64
     ffn_dim: 256
     num_layers: 2

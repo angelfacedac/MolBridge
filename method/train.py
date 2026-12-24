@@ -25,6 +25,7 @@ from .fixed_cuts import fixed_loader, greedy_masks
 from .isolated_reward import exclude_group, grouped_loader, isolated_path, reward_ids
 from .metrics import batch_loss, score_predictions, write_predictions
 from .model import MolBridge, assemble_pair
+from .rloo import greedy_batch, rloo_batch
 from .stages import (
     check_context, load_policy, load_rewards, resolve_stages, reward_partition, sha256, stage_config, stage_path,
 )
@@ -302,26 +303,61 @@ def isolated_epoch(policy, judges, loader, device, strategy, clip_norm, optimize
     return (total / len(loader.dataset)).tolist()
 
 
+def rloo_epoch(policy, judges, loader, device, strategy, clip_norm, optimizer=None):
+    """训练时每个药对有 K 条路径，验证时只看贪心路径。均按药对数汇总。"""
+    training = optimizer is not None
+    policy.train(training)
+    total = torch.zeros(6 if training else 5, device=device, dtype=torch.float64)
+    for pairs, labels, groups in loader:
+        if not pairs.bridges.size(1):
+            if training:
+                total[3] += len(labels)  # 无桥药对的 K 条路径都得到同一张完整图。
+            continue
+        pairs, labels = pairs.to(device), labels.to(device)
+        if training:
+            optimizer.zero_grad(set_to_none=True)
+            loss, stats = rloo_batch(policy, judges, pairs, labels, groups, strategy["rloo_k"])
+            update_weights(policy, optimizer, loss, clip_norm)
+            total += stats
+        else:
+            total += greedy_batch(policy, judges, pairs, labels, groups)
+    if training:
+        return (total / len(loader.dataset)).tolist()
+    reward, cuts, rate = (total[:3] / len(loader.dataset)).tolist()
+    stopped, eligible = total[3:].tolist()
+    return [reward, cuts, rate, stopped / eligible if eligible else None]
+
+
 def fit_isolated_policy(config, judges, loaders, directory, device, context):
     """只用贪心路径的最终收益选策略，不让采样收益或首步折扣收益参与选模。"""
     settings, strategy = config["training"], config["policy"]
     torch.manual_seed(settings["seed"])
     policy = UnifiedBridgePolicy(**strategy["model"]).to(device)
     optimizer = torch.optim.AdamW(policy.parameters(), lr=settings["lr"], weight_decay=settings["weight_decay"])
+    rloo = strategy.get("estimator") == "rloo"
+    if rloo:
+        context = {**context, "policy_estimator": "rloo", "rloo_k": strategy["rloo_k"]}
+    run_epoch = rloo_epoch if rloo else isolated_epoch
     best, best_epoch = -math.inf, 0
     with (directory / "policy_history.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["epoch", "lr", "sample_reward", "sample_cuts", "sample_return", "sample_cut_rate",
-                         "val_reward", "val_cuts", "val_cut_rate"])
+        if rloo:
+            writer.writerow(["epoch", "lr", "sample_reward", "sample_cuts", "sample_cut_rate",
+                             "sample_unique_graphs", "sample_reward_std", "sample_advantage_rate",
+                             "val_reward", "val_cuts", "val_cut_rate", "val_stop_rate_if_eligible"])
+        else:
+            writer.writerow(["epoch", "lr", "sample_reward", "sample_cuts", "sample_return", "sample_cut_rate",
+                             "val_reward", "val_cuts", "val_cut_rate"])
         for epoch in range(1, settings["epochs"] + 1):
             lr = set_learning_rate(optimizer, epoch, settings["lr"], settings["epochs"], settings["warmup_epochs"])
-            sampled = isolated_epoch(policy, judges, loaders["train"], device, strategy, settings["clip_norm"], optimizer)
-            reward, cuts, _, rate = isolated_epoch(
-                policy, judges, loaders["val"], device, strategy, settings["clip_norm"]
-            )
-            if not all(math.isfinite(x) for x in [*sampled, reward, cuts, rate]):
+            sampled = run_epoch(policy, judges, loaders["train"], device, strategy, settings["clip_norm"], optimizer)
+            val = run_epoch(policy, judges, loaders["val"], device, strategy, settings["clip_norm"])
+            if not rloo:
+                val = [val[0], val[1], val[3]]  # 旧版验证日志不记录首步累计回报。
+            reward, cuts = val[:2]
+            if not all(math.isfinite(x) for x in [*sampled, *val] if x is not None):
                 raise FloatingPointError("策略训练或验证收益出现非有限值。")
-            writer.writerow([epoch, lr, *sampled, reward, cuts, rate])
+            writer.writerow([epoch, lr, *sampled, *val])
             stream.flush()
             print(f"policy epoch={epoch} val_reward={reward:.6f} val_cuts={cuts:.3f}", flush=True)
             if reward > best:
@@ -641,6 +677,17 @@ def train(config, dataset, folds, data_root, output_root, device, *, config_dir=
         if sample_for_predictor and mode != "unified_softmax":
             raise ValueError("sample_for_predictor 仅用于 unified_softmax 策略")
         objective = strategy.get("objective", "reinforce")
+        estimator = strategy.get("estimator", "discounted")
+        if estimator not in ("discounted", "rloo"):
+            raise ValueError("policy.estimator 只支持 discounted 和 rloo")
+        if estimator == "rloo":
+            if objective != "isolated_reinforce" or strategy["model"].get("max_cuts", 4) is not None:
+                raise ValueError("rloo 要求 isolated_reinforce 和 max_cuts: null")
+            k = strategy.get("rloo_k", 16)
+            if type(k) is not int or k < 2:
+                raise ValueError("policy.rloo_k 必须是至少为 2 的整数")
+            strategy = {**strategy, "rloo_k": k, "discount": None}
+            config = {**config, "policy": strategy}
         if objective not in ("reinforce", "expected_immediate_reward", "discounted_reinforce", "isolated_reinforce"):
             raise ValueError(f"未知 policy.objective: {objective}")
         if strategy["model"].get("max_cuts", 4) is None and objective != "isolated_reinforce":
@@ -652,7 +699,7 @@ def train(config, dataset, folds, data_root, output_root, device, *, config_dir=
                 raise ValueError("reward_groups 必须是至少为 2 的整数")
         elif objective != "reinforce" and not sample_for_predictor:
             raise ValueError(f"policy.objective={objective} 要求 unified_softmax 且 sample_for_predictor 为 true")
-        if objective in ("discounted_reinforce", "isolated_reinforce"):
+        if estimator == "discounted" and objective in ("discounted_reinforce", "isolated_reinforce"):
             discount = strategy.get("discount")
             if type(discount) not in (int, float) or not 0 <= discount <= 1:
                 raise ValueError("policy.discount 必须是 0 到 1 之间的数")

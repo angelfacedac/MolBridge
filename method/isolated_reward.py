@@ -8,7 +8,8 @@ from torch.utils.data import DataLoader, StackDataset
 from .data import DrugPairDataset, collate_pairs
 from .discounted_reward import discounted_loss
 from .metrics import batch_loss
-from .model import PairGraph, assemble_pair
+from .model import assemble_pair
+from .policy import cut_bridges
 from .reward_groups import optimize_groups
 
 
@@ -51,6 +52,15 @@ def grouped_loader(records, cache, settings, ids, *, shuffle=False):
                       num_workers=settings["num_workers"], collate_fn=_collate_groups)
 
 
+def distinct_cuts(removed):
+    """对 [药对, 路径, 桥边] 按药对编号和删边集合去重，保留还原每条路径的索引。"""
+    batch, k, _ = removed.shape
+    rows = torch.arange(batch, device=removed.device).repeat_interleave(k)
+    keys = torch.cat((rows[:, None], removed.flatten(0, 1)), dim=1)
+    unique, inverse = torch.unique(keys, dim=0, return_inverse=True)
+    return unique[:, 0], unique[:, 1:].bool(), inverse.view(batch, k)
+
+
 class SideRewards:
     """每个预测器一次处理分配给它的所有侧，完整图损失在一条路径中只算一次。"""
 
@@ -58,6 +68,7 @@ class SideRewards:
     def __init__(self, judges, groups, pairs, full, labels):
         self.parts = []
         self.batch_size = len(labels)
+        self.bridges = pairs.bridges
         # -1 不匹配任何预测器，该侧收益保持为零。同组的两侧也各自评分。
         for group, judge in enumerate(judges):
             rows, sides = (groups == group).nonzero(as_tuple=True)
@@ -65,9 +76,7 @@ class SideRewards:
                 continue
             rows, sides = rows.to(labels.device), sides.to(labels.device)
             split = pairs.left_lengths[rows]
-            padding = full.padding[rows]
-            flat = (~padding).flatten().nonzero(as_tuple=True)[0]
-            graph = PairGraph(full.features[rows], full.bonds[rows], padding, flat)
+            graph = full.select(rows)
             target = labels[rows]
             before = batch_loss(judge.predict_graph(graph, split), target, reduction="none")
             # 化学键图两侧互不相连，按邻接矩阵的行取该侧即可保留双向边。
@@ -84,6 +93,26 @@ class SideRewards:
             scores = judge.predict_graph(full._replace(bonds=bonds), split)
             rewards[rows, sides] = before - batch_loss(scores, target, reduction="none")
         return rewards
+
+    @torch.no_grad()
+    def terminal(self, removed):
+        """只评价最终图。每个预测器批量计算不同的单侧切法，返回 [药对, 路径]。"""
+        rewards = torch.zeros((*removed.shape[:2], 2), device=removed.device)
+        for judge, rows, sides, full, split, target, before, use_cut in self.parts:
+            bridges = self.bridges[rows]
+            # 一条桥边的两端在同一分子内，用起点判断所属侧。补位从未被删。
+            on_side = use_cut.gather(1, bridges[:, :, 0].clamp_min(0))
+            indices, masks, inverse = distinct_cuts(removed[rows] & on_side[:, None])
+            changed = masks.any(1)
+            gains = before.new_zeros(len(indices))
+            # 未切分和直接 STOP 的收益精确为零，无需再送入预测器。
+            selected = indices[changed]
+            if len(selected):
+                graph = cut_bridges(full.select(selected), bridges[selected], masks[changed])
+                scores = judge.predict_graph(graph, split[selected])
+                gains[changed] = before[selected] - batch_loss(scores, target[selected], reduction="none")
+            rewards[rows, :, sides] = gains[inverse]
+        return rewards.sum(-1)
 
 
 def isolated_path(policy, judges, pairs, labels, groups, *, sample, discount):

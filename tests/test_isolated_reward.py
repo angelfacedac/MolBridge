@@ -1,4 +1,4 @@
-"""OPT-004/10、/12 的单侧隔离、路径收益、固定切分和三阶段选模。"""
+"""OPT-004/10、/12、/13 的单侧隔离、路径收益、固定切分和三阶段选模。"""
 
 import csv
 import json
@@ -400,6 +400,56 @@ class ThreeStageTests(unittest.TestCase):
         replay = self.run_steps([], predictor={"checkpoint": str(third / "best.pt")})
         for name in ("test_controls.json", "test_cuts.jsonl", "test_predictions.csv", "metrics.json"):
             self.assertEqual((third / name).read_bytes(), (replay / name).read_bytes())
+
+    def test_rloo_stage2_reuses_rewards_and_stage3_replays(self):
+        first = self.run_steps([1])
+        strategy = self.cfg["policy"]
+        self.assertEqual(strategy["estimator"], "discounted")
+        strategy.update(estimator="rloo", lr=0.0005)
+        strategy["model"]["max_cuts"] = None
+        self.assertEqual(strategy.pop("rloo_k"), 16)
+        for k in (16, 3):
+            if k == 3:
+                strategy["rloo_k"] = k
+            with patch("method.train.isolated_path", side_effect=AssertionError("RLOO 不计算中间奖励")):
+                second = self.run_steps([2], reward={"checkpoint_dir": str(first)})
+            cfg = yaml.safe_load((second.parent / "config.yml").read_text())
+            self.assertEqual(cfg["policy"]["rloo_k"], k)
+            self.assertIsNone(cfg["policy"]["discount"])
+            self.assertEqual(cfg["stages"]["policy"]["lr"], 0.0005)
+            with (second / "policy_history.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(len(rows), 2)
+            for row in rows:
+                self.assertNotIn("sample_return", row)
+                self.assertTrue(1 <= float(row["sample_unique_graphs"]) <= k)
+                self.assertTrue(0 <= float(row["sample_advantage_rate"]) <= 1)
+                self.assertGreaterEqual(float(row["sample_reward_std"]), 0)
+                self.assertTrue(0 <= float(row["val_stop_rate_if_eligible"]) <= 1)
+            best = max(rows, key=lambda row: float(row["val_reward"]))
+            saved = torch.load(second / "policy.pt", weights_only=True)
+            self.assertEqual(saved["policy_epoch"], int(best["epoch"]))
+            self.assertEqual(saved["val_reward"], float(best["val_reward"]))
+            self.assertEqual((saved["policy_estimator"], saved["rloo_k"]), ("rloo", k))
+            self.assertFalse(list(second.glob("test_*")))
+        first.rename(self.root / "hidden-rewards")
+        third = self.run_steps([3], policy={"checkpoint": str(second / "policy.pt")})
+        replay = self.run_steps([], predictor={"checkpoint": str(third / "best.pt")})
+        for name in ("test_predictions.csv", "test_cuts.jsonl", "test_controls.json", "metrics.json"):
+            self.assertEqual((third / name).read_bytes(), (replay / name).read_bytes())
+
+    def test_invalid_rloo_settings_before_training(self):
+        policy = self.cfg["policy"]
+        policy["estimator"] = "rloo"
+        with self.assertRaisesRegex(ValueError, "max_cuts"):
+            self.run_training()
+        policy["model"]["max_cuts"] = None
+        for k in (1, 0, -2, 2.5, True, None):
+            with self.subTest(k=k), patch.dict(policy, rloo_k=k), self.assertRaisesRegex(ValueError, "rloo_k"):
+                self.run_training()
+        with patch.dict(policy, estimator="other"), self.assertRaisesRegex(ValueError, "estimator"):
+            self.run_training()
+        self.assertFalse((self.root / "runs").exists())
 
     def test_shared_directory_and_incomplete_groups(self):
         reward = {"checkpoint_dir": "shared"}
