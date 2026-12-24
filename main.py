@@ -17,6 +17,7 @@ def main():
     parser.add_argument("--fold", nargs="+", type=int, help="只训练指定折，如 --fold 0 1")
     parser.add_argument("--device", help="auto、cpu 或 cuda:0")
     parser.add_argument("--evaluate", type=Path, metavar="BEST_PT", help="从权重重算测试指标")
+    parser.add_argument("--brics", action="store_true", help="/11 按 BRICS 切分，只训练预测器")
     parser.add_argument("--stages", nargs="+", type=int, help="/10 本次训练的阶段，如 2 3")
     parser.add_argument("--reward-groups", nargs="+", type=int, help="第一阶段要训练的组号，如 0")
     parser.add_argument("--reward-dir", type=Path, help="第一阶段共享输出目录或第二阶段输入目录")
@@ -25,6 +26,12 @@ def main():
     config_path = args.config or Path(__file__).with_name("config.yml")
     with config_path.open(encoding="utf-8") as stream:
         config = yaml.safe_load(stream)
+
+    if args.brics:
+        if args.evaluate:
+            parser.error("重评会自动沿用权重中保存的切分方式，请去掉 --brics。")
+        config.update(brics=True, policy=None)
+        config.pop("stages", None)
 
     if any(v is not None for v in (args.stages, args.reward_groups, args.reward_dir, args.policy_checkpoint)):
         if args.evaluate or (config.get("policy") or {}).get("objective") != "isolated_reinforce":

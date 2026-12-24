@@ -1,8 +1,23 @@
-# MolBridge · INV-004/OPT-004/10
+# MolBridge · INV-004/OPT-004
 
 MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 CSV 的列名为 `smile_1,smile_2,label`，标签从 0 开始。内置 Deng、Ryu 及 inductive 划分，数据位于根目录的 `data/`。
 
-## 按药对选择桥边
+## /11 按 BRICS 规则切分
+
+用以下命令在 Deng 第 0 折从头训练一个预测器。省略 `--brics` 时仍按默认配置运行 /10。
+
+```bash
+python main.py --dataset Deng --fold 0 --brics
+python main.py --evaluate runs/<运行目录>/fold-0/best.pt
+```
+
+`--brics` 将本次配置设为 `brics: true`、`policy: null`，跳过 /10 的三个阶段，直接使用 `training` 中的预测器设置。默认峰值学习率为 0.005，seed 42，batch size 512，训练 200 轮，按验证 Macro-F1 选模。重评自动沿用权重中记录的切分方式。
+
+每种分子在完整图上用 RDKit 找齐全部 BRICS 候选键，一次性切断，不设数量上限。保留原子特征、自环和所有连通分量，无候选键时保留完整图。同一药物更换搭档时切法不变。两侧各自做三轮 MGRM，对所有原子的第 0～3 轮表示求和，按输入顺序拼接后分类。
+
+测试时，`test_cuts.jsonl` 按 CSV 行序记录每侧的切口和分量大小。`test_cut_stats.json` 统计每个药对两侧合计的平均删边数与平均连通分量数。持久化分子缓存仍保存完整图。
+
+## /1～/10 按药对选择桥边
 
 预测器沿用 INV-001/OPT-000/4。策略从两个分子的桥边中逐步选择切分位置，最多删 4 条。每次只将选中桥边两个方向的权重置零，保留所有原子、连通分量、环内边和自环。
 
@@ -31,6 +46,7 @@ MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 C
 |---|---|
 | 75 维原子特征的字段与编码 | [features.py](method/data/features.py) |
 | 从 SMILES 构造单分子图 | [molecule.py](method/data/molecule.py) |
+| /11 固定 BRICS 切分 | [brics.py](method/data/brics.py) |
 | 按药对拼接原子与键坐标、记录药对边界 | [pair.py](method/data/pair.py) |
 | 读取药对 CSV、从缓存取图并组批 | [dataset.py](method/data/dataset.py) |
 | 加载分子缓存、构图并写回新分子 | [cache.py](method/data/cache.py) |

@@ -16,8 +16,9 @@ import numpy as np
 import torch
 import yaml
 
-from .cut_analysis import PredictorCuts, compare_cuts, record_pretraining
+from .cut_analysis import PredictorCuts, compare_cuts, describe_brics, record_pretraining
 from .data import make_loader, prepare_molecule_cache, read_pairs
+from .data.brics import brics_graphs
 from .discounted_reward import discounted_reward_loss
 from .expected_reward import expected_reward_loss
 from .fixed_cuts import fixed_loader, greedy_masks
@@ -232,6 +233,9 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None, fixed_masks
             if digest != expected.get(split):
                 raise ValueError(f"{folder / (split + '.csv')} 的 SHA-256 与 {hash_file} 记录不符。")
     records, cache = prepare_splits(data_root, folder, saved["test_splits"], saved["model_args"]["num_classes"])
+    details = None
+    if saved.get("brics"):
+        cache, details = brics_graphs(cache)
     model = MolBridge(**saved["model_args"])
     model.load_state_dict(saved["weights"])
     model.to(device)
@@ -250,6 +254,9 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None, fixed_masks
     results = {}
     for split, rows in records.items():
         loader = make_loader(rows, cache, saved)
+        if details is not None:
+            stats = describe_brics(rows, details, output_dir / f"{split}_cuts.jsonl")
+            write_json(output_dir / f"{split}_cut_stats.json", stats)
         if policy is None:
             results[split], predictions, probabilities = evaluate(model, loader, device, collect_probabilities=True)
         else:
@@ -437,6 +444,8 @@ def train_fold(config, dataset, fold, data_root, directory, device):
     folder = data_root / dataset / str(fold)
     write_json(directory / "split_hashes.json", split_hashes(folder, ["train", "val", *spec["test_splits"]]))
     records, cache = prepare_splits(data_root, folder, ("train", "val"), spec["num_classes"])
+    if config.get("brics"):
+        cache, _ = brics_graphs(cache)
     selection = fit_predictor(
         config, dataset, fold, directory, device,
         make_loader(records["train"], cache, settings, shuffle=True),
@@ -448,7 +457,7 @@ def train_fold(config, dataset, fold, data_root, directory, device):
 
 
 def fit_predictor(config, dataset, fold, directory, device, train_loader, valid_loader, *, strategy, frozen=None):
-    """/10 的奖励预测器和最终预测器都从头执行完整图基线的训练流程，后者另存冻结策略。"""
+    """从头训练预测器，/10 的最终权重另存冻结策略，/11 记录固定切分方式。"""
     spec = config["datasets"][dataset]
     settings = config["training"]
     model_args = {**config["model"], "num_classes": spec["num_classes"]}
@@ -565,6 +574,8 @@ def fit_predictor(config, dataset, fold, directory, device, train_loader, valid_
                     "test_splits": spec["test_splits"], "batch_size": settings["batch_size"],
                     "num_workers": settings["num_workers"],
                 }
+                if config.get("brics"):
+                    saved["brics"] = True
                 if frozen is not None:
                     saved.update(frozen)
                 if policy is not None:
@@ -604,12 +615,18 @@ def train(config, dataset, folds, data_root, output_root, device, *, config_dir=
             or settings["lr"] <= 0 or settings["weight_decay"] < 0 or settings["clip_norm"] <= 0):
         raise ValueError("lr 和 clip_norm 必须为有限正数，weight_decay 必须为有限非负数。")
     strategy = config.get("policy")
+    brics = config.get("brics", False)
+    if not isinstance(brics, bool):
+        raise ValueError("brics 必须为布尔值")
+    if brics and strategy is not None:
+        raise ValueError("BRICS 固定切分要求 policy 为 null")
     steps = config.get("stages", {}).get("train", [1, 2, 3])
     if steps != [1, 2, 3] and (strategy or {}).get("objective") != "isolated_reinforce":
         raise ValueError("分阶段执行要求 policy.objective 为 isolated_reinforce")
-    if strategy is not None:
+    if strategy is not None or brics:
         if config["model"].get("use_learned_graph", True) or config["model"].get("pair_readout") != "concat":
             raise ValueError("删桥实验要求关闭学习图并采用 concat 读出")
+    if strategy is not None:
         pretrain = strategy["pretrain_epochs"]
         if type(pretrain) is not int or not 0 <= pretrain < settings["epochs"] - settings["warmup_epochs"]:
             raise ValueError("pretrain_epochs 必须为非负整数，剩余轮数必须大于策略预热轮数")

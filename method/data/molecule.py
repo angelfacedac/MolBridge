@@ -40,11 +40,9 @@ class MoleculeEdges(NamedTuple):
         return cls(features, bond_index, bond_weight, bridges)
 
 
-def molecule_graph(smiles: str) -> MoleculeGraph:
-    """生成全部原子的特征和带自环的化学键图。"""
-    # 只有从 SMILES 构图时才需要化学工具，模型可以直接接收已有的张量。
+def canonical_molecule(smiles: str):
+    """建图和 BRICS 切分必须使用相同的原子编号。"""
     from rdkit import Chem
-    from .features import atom_features
 
     mol = Chem.MolFromSmiles(smiles)
     if mol is None or mol.GetNumAtoms() == 0:
@@ -53,8 +51,22 @@ def molecule_graph(smiles: str) -> MoleculeGraph:
     mol = Chem.MolFromSmiles(Chem.MolToSmiles(mol, canonical=True))
     if mol is None:
         raise ValueError("规范化后的分子无法解析")
-    mol = Chem.RenumberAtoms(mol, list(Chem.CanonicalRankAtoms(mol)))
-    features = torch.tensor([atom_features(atom) for atom in mol.GetAtoms()], dtype=torch.float32)
+    return Chem.RenumberAtoms(mol, list(Chem.CanonicalRankAtoms(mol)))
+
+
+def bond_adjacency(mol) -> Tensor:
+    """生成带自环的化学键邻接矩阵。"""
+    from rdkit import Chem
+
     bonds = torch.tensor(Chem.GetAdjacencyMatrix(mol), dtype=torch.float32)
     bonds.fill_diagonal_(1)
-    return MoleculeGraph(features, bonds)
+    return bonds
+
+
+def molecule_graph(smiles: str) -> MoleculeGraph:
+    """生成全部原子的特征和带自环的化学键图。"""
+    from .features import atom_features
+
+    mol = canonical_molecule(smiles)
+    features = torch.tensor([atom_features(atom) for atom in mol.GetAtoms()], dtype=torch.float32)
+    return MoleculeGraph(features, bond_adjacency(mol))

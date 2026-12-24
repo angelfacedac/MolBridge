@@ -19,7 +19,8 @@ model:
   use_learned_graph: false
   pair_readout: concat  # 沿用 INV-001/OPT-000/4 的分侧求和与拼接。
 
-# INV-004/OPT-004/10。设为 policy: null 可单独复跑完整图基线。
+# 默认运行 /10。加 --brics 运行 /11，只用下方 training 参数训练预测器。
+# 单独复跑完整图基线时设为 policy: null，省略 --brics。
 policy:
   mode: unified_softmax  # STOP 和两侧剩余桥边一起做 Softmax。
   objective: isolated_reinforce  # 先训练奖励预测器，再单独学习策略，最后固定切法训练新预测器。

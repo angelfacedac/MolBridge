@@ -100,6 +100,20 @@ def describe_cuts(dataset, selections, path):
     }
 
 
+def describe_brics(records, details, path):
+    """按测试药对统计两侧合计数量。原图可能已包含多个连通分量。"""
+    cuts = components = 0
+    with path.open("w", encoding="utf-8") as stream:
+        for a, b, _ in records:
+            row = {"left": details[a], "right": details[b]}
+            for side in row.values():
+                cuts += len(side["cuts"])
+                components += len(side["component_sizes"])
+            stream.write(json.dumps(row, separators=(",", ":")) + "\n")
+    return {"pairs": len(records), "mean_cuts_per_pair": cuts / len(records),
+            "mean_components_per_pair": components / len(records)}
+
+
 def uniform_single_cut(bridges, generator):
     """在药对的全部有效桥边中等概率抽一条。末尾补位不参与，无桥行原样保留。"""
     valid = bridges[:, :, 0] >= 0
