@@ -20,17 +20,34 @@ def main():
     variant = parser.add_mutually_exclusive_group()
     variant.add_argument("--brics", action="store_true", help="/11 按 BRICS 切分，只训练预测器")
     variant.add_argument("--alternating-rloo", action="store_true", help="/14 每批交替训练，RLOO 比较两侧最终切法")
-    parser.add_argument("--stages", nargs="+", type=int, help="/10 本次训练的阶段，如 2 3")
+    variant.add_argument("--counterfactual", action="store_true", help="/15 用 Meta 上的反事实收益学习 BRICS 切分")
+    parser.add_argument("--episodes", type=int, help="/15 全训练集的策略更新次数")
+    parser.add_argument("--policy-lr", type=float, help="/15 策略的 Adam 学习率")
+    parser.add_argument("--stages", nargs="+", type=int, help="/10 选阶段 1～3，/15 选 1 学策略、2 训预测器")
     parser.add_argument("--reward-groups", nargs="+", type=int, help="第一阶段要训练的组号，如 0")
     parser.add_argument("--reward-dir", type=Path, help="第一阶段共享输出目录或第二阶段输入目录")
-    parser.add_argument("--policy-checkpoint", type=Path, help="第三阶段使用的 policy.pt")
+    parser.add_argument("--policy-checkpoint", type=Path, help="训练最终预测器时使用的策略权重")
     args = parser.parse_args()
     config_path = args.config or Path(__file__).with_name("config.yml")
     with config_path.open(encoding="utf-8") as stream:
         config = yaml.safe_load(stream)
 
-    if args.evaluate and (args.brics or args.alternating_rloo):
-        parser.error("重评会自动沿用权重中保存的切分方式，请去掉 --brics 或 --alternating-rloo。")
+    if args.evaluate and (args.brics or args.alternating_rloo or args.counterfactual):
+        parser.error("重评会自动沿用权重中保存的切分方式，请去掉训练变体参数。")
+    if not args.counterfactual and (args.episodes is not None or args.policy_lr is not None):
+        parser.error("--episodes 和 --policy-lr 需要 --counterfactual")
+    if args.counterfactual:
+        if args.reward_groups is not None or args.reward_dir is not None:
+            parser.error("/15 不使用奖励预测器分组")
+        options = config.setdefault("counterfactual", {})
+        for name, value in (("stages", args.stages), ("episodes", args.episodes), ("lr", args.policy_lr),
+                            ("checkpoint", str(args.policy_checkpoint.resolve()) if args.policy_checkpoint else None)):
+            if value is not None:
+                options[name] = value
+        config.update(policy=None, brics=False)
+        config.pop("stages", None)
+        if args.fold is None:
+            args.fold = [0]
     if args.brics:
         config.update(brics=True, policy=None)
         config.pop("stages", None)
@@ -42,7 +59,9 @@ def main():
                       sample_for_predictor=True, pretrain_epochs=0)
         policy["model"]["max_cuts"] = None
 
-    if any(v is not None for v in (args.stages, args.reward_groups, args.reward_dir, args.policy_checkpoint)):
+    if not args.counterfactual and any(v is not None for v in (
+        args.stages, args.reward_groups, args.reward_dir, args.policy_checkpoint
+    )):
         if args.evaluate or (config.get("policy") or {}).get("objective") != "isolated_reinforce":
             parser.error("分阶段参数只用于 /10 训练，不能和 --evaluate 混用")
         stages = config.setdefault("stages", {})

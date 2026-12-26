@@ -2,6 +2,24 @@
 
 MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 CSV 的列名为 `smile_1,smile_2,label`，标签从 0 开始。内置 Deng、Ryu 及 inductive 划分，数据位于根目录的 `data/`。
 
+## /15 用其他药对的预测损失学习 BRICS 切分
+
+仅用于 Deng 第 0 折。第一阶段明确指定策略学习率和回合数。第二阶段指定需要冻结的策略权重。下例的 `LR`、`EPISODES` 和 `POLICY_PT` 分别代表这三个参数。
+
+```bash
+python main.py --counterfactual --stages 1 --policy-lr "$LR" --episodes "$EPISODES"
+python main.py --counterfactual --stages 2 --policy-checkpoint "$POLICY_PT"
+```
+
+第一条命令去掉 `--stages 1` 可连续执行两阶段，默认冻结最后一次更新后的策略。原有的 /10 等入口保持不变。
+
+1. **学习切分。** 只读原始 train，按 seed 42 分层拆为 Train 和 Meta，分别有 20,844 和 5,212 个药对，行号写入 `meta_split.json`。每步根据两侧 WL 计数、试切后的计数差和已切比例，给所有剩余 BRICS 键及 STOP 打分。Train 采样，Meta 贪心。每个实际访问的状态枚举全部动作，逐一改变一条训练记录，比较继续切分和立即停止在同一份 Meta 上的平均交叉熵。用固定随机特征和岭回归评价，按动作概率加权优势，每回合只做一次 Adam 更新。`training.batch_size` 控制分批计算，不抽取部分药对。
+2. **验证切分。** 固定策略，按药对贪心切分。恢复原始 train 全部记录，从头训练拼接版 MGRM，按原验证集 Macro-F1 选择 `best.pt`。该文件内含策略，可用 `python main.py --evaluate "$BEST_PT"` 独立重评。各划分的实际切口和统计见 `*_cuts.jsonl`、`*_cut_stats.json`。
+
+`policy_history.csv` 记录每回合的 Meta 交叉熵、首步 STOP 比例（仅计有候选的药对）、平均切口数和梯度范数。第 1 回合的切法由初始策略 `policy-0000.pt` 产生，更新后保存 `policy-0001.pt`。按表中的 `policy_step` 对应产生该行数据的权重。不同回合共用同一份 Meta，最终效果须用独立的下游评估判断。
+
+CUDA 环境有 Triton 时会融合 65 类的交叉熵差值计算，其他环境使用 PyTorch。每个药对用一个 64 位整数记录切口，最多容纳 63 个候选位置。Deng 第 0 折原训练集中最多有 53 个，可一直切到没有候选为止。
+
 ## /14 每批交替训练，用 RLOO 比较两侧同时切分的结果
 
 ```bash

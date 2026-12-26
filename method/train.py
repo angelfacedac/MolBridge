@@ -17,6 +17,9 @@ import torch
 import yaml
 
 from .cut_analysis import PredictorCuts, compare_cuts, describe_brics, record_pretraining
+from .counterfactual import experiment as counterfactual
+from .counterfactual.policy import CutPolicy
+from .counterfactual.wl import WLGraphs
 from .data import make_loader, prepare_molecule_cache, read_pairs
 from .data.brics import brics_graphs
 from .discounted_reward import discounted_reward_loss
@@ -258,8 +261,15 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None, fixed_masks
     if output_dir is None:
         output_dir = Path(mkdtemp(prefix="eval-", dir=path.resolve().parent))
     results = {}
+    if "wl_policy" in saved:
+        cutter = CutPolicy().to(device).eval()
+        cutter.load_state_dict(saved["wl_policy"])
+        graphs = WLGraphs(cache, device)
     for split, rows in records.items():
-        loader = make_loader(rows, cache, saved)
+        if "wl_policy" in saved:
+            loader = counterfactual.cut_loader(cutter, graphs, rows, saved, output_dir, split)
+        else:
+            loader = make_loader(rows, cache, saved)
         if details is not None:
             stats = describe_brics(rows, details, output_dir / f"{split}_cuts.jsonl")
             write_json(output_dir / f"{split}_cut_stats.json", stats)
@@ -274,7 +284,7 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None, fixed_masks
             )
             results[split] = report["policy"]
             write_json(output_dir / f"{split}_controls.json", report)
-        write_predictions(output_dir / f"{split}_predictions.csv", loader.dataset.records, predictions, probabilities)
+        write_predictions(output_dir / f"{split}_predictions.csv", rows, predictions, probabilities)
     write_json(output_dir / "metrics.json", {"epoch": saved["epoch"], "scores": results, "split_sha256": hashes})
     print(f"评估目录 {output_dir}\n{results}", flush=True)
     return results
@@ -474,8 +484,41 @@ def train_stages(config, dataset, fold, data_root, directory, device):
     return evaluate_checkpoint(directory / "best.pt", data_root, device, output_dir=directory, fixed_masks=masks)
 
 
+def train_counterfactual(config, dataset, fold, data_root, directory, device):
+    """策略阶段只读原 train。冻结后用原 train 全量训练，在原 val 选预测器。"""
+    spec, settings = config["datasets"][dataset], config["training"]
+    options = config["counterfactual"]
+    folder = data_root / dataset / str(fold)
+    hashes = split_hashes(folder, ["train"])
+    write_json(directory / "split_hashes.json", hashes)
+    context = dict(dataset=dataset, fold=fold, num_classes=spec["num_classes"], train_sha256=hashes["train"])
+    records, cache = prepare_splits(data_root, folder, ["train"], spec["num_classes"])
+    graphs = WLGraphs(cache, device)
+    if 1 in options["stages"]:
+        path, stats = counterfactual.learn(config, records["train"], graphs, context, directory)
+        if 2 not in options["stages"]:
+            return {"policy": stats}
+    else:
+        path = options["checkpoint"]
+    policy, frozen = counterfactual.frozen_policy(path, context, device)
+    hashes.update(split_hashes(folder, ["val", *spec["test_splits"]]))
+    write_json(directory / "split_hashes.json", hashes)
+    val, val_cache = prepare_splits(data_root, folder, ["val"], spec["num_classes"])
+    train_loader = counterfactual.cut_loader(policy, graphs, records["train"], settings, directory,
+                                            "train", shuffle=True)
+    val_loader = counterfactual.cut_loader(policy, WLGraphs(val_cache, device), val["val"], settings,
+                                          directory, "val")
+    selection = fit_predictor(config, dataset, fold, directory, device, train_loader, val_loader,
+                              strategy=None, frozen=frozen)
+    if config.get("validation_only"):
+        return {"val": selection}
+    return evaluate_checkpoint(directory / "best.pt", data_root, device, output_dir=directory)
+
+
 def train_fold(config, dataset, fold, data_root, directory, device):
     directory.mkdir()
+    if "counterfactual" in config:
+        return train_counterfactual(config, dataset, fold, data_root, directory, device)
     strategy = config.get("policy")
     if strategy and strategy.get("objective") == "isolated_reinforce":
         return train_stages(config, dataset, fold, data_root, directory, device)
@@ -651,6 +694,8 @@ def code_revision():
 
 
 def train(config, dataset, folds, data_root, output_root, device, *, config_dir=None):
+    if "counterfactual" in config:
+        config = counterfactual.resolve(config, dataset, folds, config_dir or Path.cwd())
     settings = config["training"]
     if settings["epochs"] < 1 or settings["batch_size"] < 1 or settings["patience"] < 0:
         raise ValueError("epochs 和 batch_size 必须为正数，patience 必须为非负数。")
