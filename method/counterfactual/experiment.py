@@ -1,4 +1,4 @@
-"""OPT-004/15 的回合训练、策略权重和用于 MGRM 的固定切法。"""
+"""OPT-004/15、/16 的回合训练、策略权重和用于 MGRM 的固定切法。"""
 
 import csv
 import json
@@ -16,35 +16,47 @@ from ..fixed_cuts import fixed_loader
 from ..stages import check_context
 from .policy import CutPolicy, PairStates, update_policy
 from .ridge import Proxy
-from .wl import WLGraphs
+from .rule_search import search_rules
 
 
 def resolve(config, dataset, folds, base):
     options = dict(config["counterfactual"])
+    mode = options.get("mode", "pair")
+    if mode not in ("pair", "global_rules", "random_rules"):
+        raise ValueError("未知的 counterfactual.mode")
     if dataset != "Deng" or list(folds) != [0]:
-        raise ValueError("/15 使用 Deng 第 0 折")
+        raise ValueError("/15、/16 使用 Deng 第 0 折")
     if config.get("brics") or config.get("policy") or config.get("stages"):
-        raise ValueError("/15 不能混用旧策略或固定 BRICS 切分")
+        raise ValueError("/15、/16 不能混用旧策略或固定 BRICS 切分")
     if config["model"].get("use_learned_graph", True) or config["model"].get("pair_readout") != "concat":
-        raise ValueError("/15 的预测器要求关闭学习图并使用 concat 读出")
+        raise ValueError("/15、/16 的预测器要求关闭学习图并使用 concat 读出")
     steps = options.setdefault("stages", [1, 2])
     if steps not in ([1], [2], [1, 2]):
-        raise ValueError("/15 stages 必须为 [1]、[2] 或 [1, 2]")
+        raise ValueError("/15、/16 stages 必须为 [1]、[2] 或 [1, 2]")
     if 1 in steps:
         if options.get("checkpoint"):
-            raise ValueError("复用 /15 策略权重时请只选 --stages 2")
+            raise ValueError("复用策略权重时请只选 --stages 2")
         if type(options.get("episodes")) is not int or options["episodes"] < 1:
-            raise ValueError("/15 需要指定正整数 --episodes")
+            raise ValueError("需要指定正整数 --episodes")
+        if mode != "pair":
+            paths = options.setdefault("paths", 4)
+            if type(paths) is not int or paths < 1:
+                raise ValueError("/16 需要正整数 --paths")
         lr = options.get("lr")
-        if type(lr) not in (float, int) or not math.isfinite(lr) or lr <= 0:
-            raise ValueError("/15 需要指定有限正数 --policy-lr")
+        if mode == "random_rules":
+            if lr is not None:
+                raise ValueError("随机规则对照不使用 --policy-lr")
+        elif type(lr) not in (float, int) or not math.isfinite(lr) or lr <= 0:
+            raise ValueError("需要指定有限正数 --policy-lr")
     else:
         if not options.get("checkpoint"):
-            raise ValueError("/15 单独训练预测器时需要 --policy-checkpoint")
+            raise ValueError("单独训练预测器时需要 --policy-checkpoint")
         path = (base / options["checkpoint"]).resolve()
         if not path.is_file():
             raise FileNotFoundError(path)
         options = dict(stages=steps, checkpoint=str(path))
+        if mode != "pair":
+            options["mode"] = mode
     return {**config, "counterfactual": options}
 
 
@@ -89,6 +101,9 @@ def learn(config, records, graphs, context, directory):
     split = dict(seed=42, source_sha256=context["train_sha256"],
                  train=fit_idx.tolist(), meta=meta_idx.tolist())
     (directory / "meta_split.json").write_text(json.dumps(split) + "\n", encoding="utf-8")
+    if options.get("mode", "pair") != "pair":
+        return search_rules(options, settings["seed"], graphs, [records[i] for i in fit_idx],
+                            [records[i] for i in meta_idx], context, directory)
     train = PairStates(graphs, [records[i] for i in fit_idx], settings["batch_size"])
     meta = PairStates(graphs, [records[i] for i in meta_idx], settings["batch_size"])
     y = torch.tensor([r.label for r in records], device=device)
@@ -145,9 +160,14 @@ def cut_loader(policy, graphs, rows, settings, directory, split, *, shuffle=Fals
     return fixed_loader(rows, graphs.graphs, settings, masks, shuffle=shuffle)
 
 
-def frozen_policy(path, context, device):
+def frozen_policy(path, context, device, mode="pair"):
     saved = torch.load(Path(path), map_location="cpu", weights_only=True)
     check_context(saved, context, path)
+    if saved.get("mode", "pair") != mode:
+        raise ValueError("切分权重与当前策略模式不一致")
+    if mode != "pair":
+        rules = [key for key, keep in zip(saved["rules"], saved["restore"], strict=True) if keep]
+        return None, dict(restored_rules=rules, policy_episode=saved["episode"])
     policy = CutPolicy()
     policy.load_state_dict(saved["wl_policy"])
     return policy.to(device).eval(), dict(wl_policy=saved["wl_policy"], policy_episode=saved["episode"])

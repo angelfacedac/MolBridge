@@ -6,7 +6,7 @@ from hashlib import blake2b
 import numpy as np
 import torch
 
-from ..data.brics import brics_edges
+from ..data.brics import brics_rules
 from ..data.molecule import canonical_molecule
 
 
@@ -62,13 +62,16 @@ class WLGraphs:
         self.device = device
         self.ids = {s: i for i, s in enumerate(cache)}
         self.graphs = {}
+        self.edge_rules = {}
         # 补位原子查第 0 行，计入额外的桶，返回时丢掉该桶。
         colors = [[BINS] * 4]
         width = max(len(g.features) for g in cache.values())
         offsets = np.zeros((len(cache), width), dtype=np.int64)
         local_bits = []
         for smiles, original in cache.items():
-            edges = brics_edges(canonical_molecule(smiles))
+            rules = brics_rules(canonical_molecule(smiles))
+            edges = list(rules)
+            self.edge_rules[smiles] = tuple(rules.values())
             graph = original._replace(bridges=torch.tensor(edges, dtype=torch.long).reshape(-1, 2))
             self.graphs[smiles] = graph
             for atom, (bits, table) in enumerate(_local_tables(graph)):

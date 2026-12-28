@@ -21,6 +21,8 @@ model:
 
 # 默认运行 /10。加 --brics 运行 /11，只用下方 training 参数训练预测器。
 # 加 --alternating-rloo 运行 /14，每批交替更新两个网络，忽略分组与阶段设置。
+# /15 使用 --counterfactual，/16 使用 --global-rules 或 --random-rules（等预算对照）。
+# /16 的主路径数由 --paths 指定，默认 4。实际参数保存到运行配置的 counterfactual 段。
 # 单独复跑完整图基线时设为 policy: null，省略 --brics。
 policy:
   mode: unified_softmax  # STOP 和两侧剩余桥边一起做 Softmax。

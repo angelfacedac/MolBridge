@@ -2,6 +2,22 @@
 
 MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 CSV 的列名为 `smile_1,smile_2,label`，标签从 0 开始。内置 Deng、Ryu 及 inductive 划分，数据位于根目录的 `data/`。
 
+## /16 从 BRICS 全切出发，学习全局共享的接回规则
+
+仅用于 Deng 第 0 折。第一阶段只读原训练集，复用 /15 的 Train、Meta 划分和 WL 岭回归代理。训练时指定策略学习率 `LR` 和更新次数 `EPISODES`。主路径数 `--paths` 默认为 4。第二阶段的 `POLICY_PT` 指向第一阶段 `fold-0/best_policy.pt`。
+
+```bash
+python main.py --global-rules --stages 1 --episodes "$EPISODES" --policy-lr "$LR" --paths 4
+python main.py --global-rules --stages 2 --policy-checkpoint "$POLICY_PT"
+python main.py --evaluate "$BEST_PT"
+```
+
+1. **规则搜索。** 用原始键两端的 BRICS 环境编号和键型分组，按覆盖的 Train 药物数降序决定 39 类键的去留，同数按规则排序。一次决定同时用于 Train 和 Meta 上的所有匹配位置。遇到 Train 未见的规则保持切断。每步只翻转当前动作，保留前缀，从新状态续采到终点。用保持切断与接回的最终 Meta 交叉熵之差更新接回概率。每轮汇总全部主路径后只做一次 Adam 更新。
+2. **选规则。** 每次更新后另做一次贪心评价，接回概率至少 0.5 时接回。按贪心 Meta 交叉熵最低、同分取最早选出 `best_policy.pt`。采样最优值只用于观察。`rules.json` 记录规则顺序，`policy_history.csv` 每行的 `restore` 为更新后的贪心决定（1 接回、0 保持切断），`sample_restore` 为本轮更新前最佳主路径。第 n 次更新对应 `policy-NNNN.pt`，初始权重为 `policy-0000.pt`。
+3. **训练和重评。** 冻结选中的规则，对原训练、验证和测试药对应用同一套切法，按 /11 的设置从头训练 MGRM。以验证 Macro-F1 选出的 `best.pt` 内含接回规则，可独立重评。各划分保存 `*_cuts.jsonl` 和 `*_cut_stats.json`。第一条命令省略 `--stages 1` 可连续完成两个阶段。
+
+**可选的等预算随机对照。** 将第一条命令的 `--global-rules` 换为 `--random-rules`，去掉 `--policy-lr "$LR"`。每轮独立抽取 $K(1+39)+1$ 套规则，每类以 0.5 的概率接回，按最低 Meta 交叉熵选规则。默认 161 次拟合，对应策略组的 4 条主路径、156 条反事实分支及 1 次贪心评价。单独运行第二阶段时也使用 `--random-rules`。
+
 ## /15 用其他药对的预测损失学习 BRICS 切分
 
 仅用于 Deng 第 0 折。第一阶段明确指定策略学习率和回合数。第二阶段指定需要冻结的策略权重。下例的 `LR`、`EPISODES` 和 `POLICY_PT` 分别代表这三个参数。

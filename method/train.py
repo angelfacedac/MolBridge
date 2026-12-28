@@ -243,8 +243,8 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None, fixed_masks
                 raise ValueError(f"{folder / (split + '.csv')} 的 SHA-256 与 {hash_file} 记录不符。")
     records, cache = prepare_splits(data_root, folder, saved["test_splits"], saved["model_args"]["num_classes"])
     details = None
-    if saved.get("brics"):
-        cache, details = brics_graphs(cache)
+    if saved.get("brics") or "restored_rules" in saved:
+        cache, details = brics_graphs(cache, saved.get("restored_rules", ()))
     model = MolBridge(**saved["model_args"])
     model.load_state_dict(saved["weights"])
     model.to(device)
@@ -493,21 +493,32 @@ def train_counterfactual(config, dataset, fold, data_root, directory, device):
     write_json(directory / "split_hashes.json", hashes)
     context = dict(dataset=dataset, fold=fold, num_classes=spec["num_classes"], train_sha256=hashes["train"])
     records, cache = prepare_splits(data_root, folder, ["train"], spec["num_classes"])
-    graphs = WLGraphs(cache, device)
+    mode = options.get("mode", "pair")
+    graphs = WLGraphs(cache, device) if 1 in options["stages"] or mode == "pair" else None
     if 1 in options["stages"]:
         path, stats = counterfactual.learn(config, records["train"], graphs, context, directory)
         if 2 not in options["stages"]:
             return {"policy": stats}
     else:
         path = options["checkpoint"]
-    policy, frozen = counterfactual.frozen_policy(path, context, device)
+    policy, frozen = counterfactual.frozen_policy(path, context, device, mode)
     hashes.update(split_hashes(folder, ["val", *spec["test_splits"]]))
     write_json(directory / "split_hashes.json", hashes)
     val, val_cache = prepare_splits(data_root, folder, ["val"], spec["num_classes"])
-    train_loader = counterfactual.cut_loader(policy, graphs, records["train"], settings, directory,
-                                            "train", shuffle=True)
-    val_loader = counterfactual.cut_loader(policy, WLGraphs(val_cache, device), val["val"], settings,
-                                          directory, "val")
+    if mode == "pair":
+        train_loader = counterfactual.cut_loader(policy, graphs, records["train"], settings, directory,
+                                                "train", shuffle=True)
+        val_loader = counterfactual.cut_loader(policy, WLGraphs(val_cache, device), val["val"], settings,
+                                              directory, "val")
+    else:
+        def loader(rows, cache, split):
+            cut, details = brics_graphs(cache, frozen["restored_rules"])
+            stats = describe_brics(rows, details, directory / f"{split}_cuts.jsonl")
+            write_json(directory / f"{split}_cut_stats.json", stats)
+            return make_loader(rows, cut, settings, shuffle=split == "train")
+
+        train_loader = loader(records["train"], cache, "train")
+        val_loader = loader(val["val"], val_cache, "val")
     selection = fit_predictor(config, dataset, fold, directory, device, train_loader, val_loader,
                               strategy=None, frozen=frozen)
     if config.get("validation_only"):

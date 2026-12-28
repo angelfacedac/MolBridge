@@ -63,6 +63,14 @@ class Proxy:
         projection = np.random.default_rng(42).standard_normal((2, BINS, 512)) / np.sqrt(512)
         self.projection = torch.as_tensor(np.hstack(projection), device=device)
 
+    def project(self, graphs, keys):
+        """按 (分子编号, 已切键掩码) 计算分子放在左侧或右侧时的投影。"""
+        parts = []
+        for batch in keys.split(1024):
+            hist = graphs.counts(*batch.T).double()
+            parts.append(F.normalize(hist) @ self.projection)
+        return torch.cat(parts)
+
     def features(self, states, pair, final):
         """重复出现的单分子切法只投影一次。左右两块 P 实现有序拼接后的一次投影。"""
         drugs = states.drugs[pair]
@@ -70,11 +78,7 @@ class Proxy:
         keys, inverse = np.unique(np.stack((drugs.ravel(), masks.ravel()), axis=1),
                                   axis=0, return_inverse=True)
         device = self.projection.device
-        parts = []
-        for batch in torch.as_tensor(keys, device=device).split(1024):
-            hist = states.graphs.counts(*batch.T).double()
-            parts.append(F.normalize(hist) @ self.projection)
-        projected = torch.cat(parts)
+        projected = self.project(states.graphs, torch.as_tensor(keys, device=device))
         ref = torch.as_tensor(inverse.reshape(-1, 2), device=device)
         return (projected[ref[:, 0], :512] + projected[ref[:, 1], 512:]).relu_()
 
