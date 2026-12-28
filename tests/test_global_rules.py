@@ -163,7 +163,10 @@ class GlobalRulesTests(unittest.TestCase):
             for directory in (first, random):
                 with (directory / "policy_history.csv").open() as f:
                     history = list(csv.DictReader(f))
+                self.assertEqual(list(directory.glob("*.pt")), [directory / "best_policy.pt"])
                 saved = torch.load(directory / "best_policy.pt", weights_only=True)
+                best = min(history, key=lambda row: float(row["meta_ce"]))
+                self.assertEqual(saved["episode"], int(best["episode"]))
                 self.assertEqual(len(history), 3)
                 self.assertEqual(saved["meta_ce"], min(float(r["meta_ce"]) for r in history))
                 self.assertEqual(sum(int(r["fits"]) for r in history), 3 * (2 * (1 + len(saved["rules"])) + 1))

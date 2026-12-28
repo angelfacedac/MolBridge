@@ -2,7 +2,6 @@
 
 import csv
 import json
-from shutil import copyfile
 from time import perf_counter
 
 import torch
@@ -39,16 +38,6 @@ def search_rules(options, seed, graphs, train, meta, context, directory):
         policy = RulePolicy(size).to(device)
         optimizer = torch.optim.Adam(policy.parameters(), lr=options["lr"])
 
-    def save(step, restore, ce):
-        path = directory / f"policy-{step:04d}.pt"
-        saved = dict(**context, mode=mode, episode=step, rules=scorer.order, restore=restore.tolist(), meta_ce=ce)
-        if policy is not None:
-            saved["rule_policy"] = policy.state_dict()
-        torch.save(saved, path)
-        return path
-
-    if policy is not None:
-        save(0, policy.greedy(), None)
     best_path = directory / "best_policy.pt"
     best_ce, best_step = float("inf"), 0
     with (directory / "policy_history.csv").open("w", newline="", encoding="utf-8") as stream:
@@ -67,10 +56,16 @@ def search_rules(options, seed, graphs, train, meta, context, directory):
                 samples, losses, norm = update_policy(policy, optimizer, scorer, paths, generator)
                 restore = policy.greedy()
                 ce = scorer(restore[None]).item()
-            path = save(episode, restore, ce)
             if ce < best_ce:
                 best_ce, best_step = ce, episode
-                copyfile(path, best_path)
+                saved = dict(**context, mode=mode, episode=episode, rules=scorer.order,
+                             restore=restore.tolist(), meta_ce=ce)
+                if policy is not None:
+                    saved["rule_policy"] = policy.state_dict()
+                # 写完再替换，避免中途退出损坏已有的最佳权重。
+                temporary = best_path.with_suffix(".tmp")
+                torch.save(saved, temporary)
+                temporary.replace(best_path)
             train_cuts, meta_cuts = scorer.mean_cuts(restore)
             winner = losses.argmin()
             elapsed = perf_counter() - start
