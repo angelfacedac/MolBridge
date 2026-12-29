@@ -2,6 +2,22 @@
 
 MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 CSV 的列名为 `smile_1,smile_2,label`，标签从 0 开始。内置 Deng、Ryu 及 inductive 划分，数据位于根目录的 `data/`。
 
+## /17 从每个药对提取一对连通子图
+
+仅用于 Deng 第 0 折。用 `--subgraphs shared` 运行主方案。第一阶段指定更新次数 `EPISODES` 和学习率 `LR`，第二阶段的 `POLICY_PT` 指向入选的 `fold-0/best_policy.pt`。省略第一条命令中的 `--stages 1` 可以连续运行两阶段。
+
+```bash
+python main.py --subgraphs shared --stages 1 --episodes "$EPISODES" --policy-lr "$LR" --paths 4 --sigma 0.05
+python main.py --subgraphs shared --stages 2 --policy-checkpoint "$POLICY_PT"
+python main.py --evaluate "$BEST_PT"
+```
+
+1. **提取。** 枚举两个分子的 BRICS 片段配对，选得分最高的一对。每步比较两侧相邻片段与 STOP，合计最多接回两个片段。只保留两侧选中的原子和内部键，沿用原始 75 维原子特征。固定高斯投影（seed 42）把归一化的 0～3 阶 WL 计数映射到 16 维。起点和 STOP 分别使用 32 维对称配对特征，扩展时再考虑新增片段、连接环境和原键型。只学习三个线性评分向量，共 178 个参数，中心从零初始化。
+2. **搜索。** 每套扰动参数同时用于 Train 和 Meta 上全部药对的所有步骤。用 /16 的代理预测器在所选子图上重新拟合，奖励取负 Meta 平均交叉熵。每次更新用 K 个方向的正反扰动估计 PGPE 梯度，Adam 更新一次，再用无扰动中心评分。默认 K=4，每次更新共拟合 9 次。仅保留中心 Meta 交叉熵最低的权重，同分取最早。见 `policy_history.csv` 中的 `meta_ce`，`sample_min_ce` 仅描述探索过程。
+3. **训练和重评。** 冻结中心参数，按原始划分提取子图，从头训练拼接版 MGRM，按验证 Macro-F1 选模。`best.pt` 内含提取所需参数，可单独重评。各划分的 `*_subgraphs.jsonl` 逐行保存两侧 SMILES、片段和原子编号（从 0 开始，原子编号沿用规范化后的分子缓存），`*_subgraph_stats.json` 汇总扩展次数和保留原子数。
+
+**对照。** 两阶段都将 `shared` 换为 `independent`，可让每个药对独立采样参数扰动，同一药对内各步共用。各药对扰动向量求和后乘全局回报差。等量随机对照只运行第二阶段，用 `--subgraphs random --stages 2 --policy-checkpoint "$POLICY_PT"` 加载共享探索权重，按每个药对两侧各自的片段数，从同样大小的连通片段组合中均匀抽取。
+
 ## /16 从 BRICS 全切出发，学习全局共享的接回规则
 
 仅用于 Deng 第 0 折。第一阶段只读原训练集，复用 /15 的 Train、Meta 划分和 WL 岭回归代理。训练时指定策略学习率 `LR` 和更新次数 `EPISODES`。主路径数 `--paths` 默认为 4。第二阶段的 `POLICY_PT` 指向第一阶段 `fold-0/best_policy.pt`。

@@ -7,6 +7,17 @@ from torch.nn import functional as F
 from .wl import BINS
 
 
+def refit_ce(pairs, labels, targets, eye):
+    """按完整方案重新拟合岭回归。pairs 为 [方案, Train + Meta, 512]。"""
+    train, meta = pairs.split([len(labels), len(targets)], dim=1)
+    xt = train.transpose(1, 2)
+    factor = torch.linalg.cholesky(xt @ train + eye)
+    weights = torch.cholesky_solve(xt @ labels, factor)
+    logits = meta @ weights
+    return F.cross_entropy(logits.transpose(1, 2), targets.expand(len(pairs), -1),
+                           reduction="none").mean(1)
+
+
 class Ridge:
     def __init__(self, train, labels, meta, targets):
         self.train, self.labels, self.targets = train, labels, targets

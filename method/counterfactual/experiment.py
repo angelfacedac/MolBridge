@@ -1,4 +1,4 @@
-"""OPT-004/15、/16 的回合训练、策略权重和用于 MGRM 的固定切法。"""
+"""OPT-004/15～17 的回合训练、策略权重和用于 MGRM 的固定切法。"""
 
 import csv
 import json
@@ -14,6 +14,8 @@ from ..cut_analysis import describe_cuts
 from ..data import DrugPairDataset
 from ..fixed_cuts import fixed_loader
 from ..stages import check_context
+from .extraction import PARAMETERS
+from .pgpe import search_subgraphs
 from .policy import CutPolicy, PairStates, update_policy
 from .ridge import Proxy
 from .rule_search import search_rules
@@ -22,17 +24,27 @@ from .rule_search import search_rules
 def resolve(config, dataset, folds, base):
     options = dict(config["counterfactual"])
     mode = options.get("mode", "pair")
-    if mode not in ("pair", "global_rules", "random_rules"):
+    if mode not in ("pair", "global_rules", "random_rules", "subgraphs"):
         raise ValueError("未知的 counterfactual.mode")
     if dataset != "Deng" or list(folds) != [0]:
-        raise ValueError("/15、/16 使用 Deng 第 0 折")
+        raise ValueError("/15～17 使用 Deng 第 0 折")
     if config.get("brics") or config.get("policy") or config.get("stages"):
-        raise ValueError("/15、/16 不能混用旧策略或固定 BRICS 切分")
+        raise ValueError("/15～17 不能混用旧策略或固定 BRICS 切分")
     if config["model"].get("use_learned_graph", True) or config["model"].get("pair_readout") != "concat":
-        raise ValueError("/15、/16 的预测器要求关闭学习图并使用 concat 读出")
+        raise ValueError("/15～17 的预测器要求关闭学习图并使用 concat 读出")
     steps = options.setdefault("stages", [1, 2])
     if steps not in ([1], [2], [1, 2]):
-        raise ValueError("/15、/16 stages 必须为 [1]、[2] 或 [1, 2]")
+        raise ValueError("/15～17 stages 必须为 [1]、[2] 或 [1, 2]")
+    if mode == "subgraphs":
+        exploration = options.setdefault("exploration", "shared")
+        if exploration not in ("shared", "independent", "random"):
+            raise ValueError("未知的 /17 exploration")
+        if exploration == "random" and steps != [2]:
+            raise ValueError("等量随机对照请用 --stages 2 并提供共享探索权重")
+        if 1 in steps:
+            sigma = options.setdefault("sigma", 0.05)
+            if type(sigma) not in (float, int) or not math.isfinite(sigma) or sigma <= 0:
+                raise ValueError("/17 需要有限正数 --sigma")
     if 1 in steps:
         if options.get("checkpoint"):
             raise ValueError("复用策略权重时请只选 --stages 2")
@@ -41,7 +53,7 @@ def resolve(config, dataset, folds, base):
         if mode != "pair":
             paths = options.setdefault("paths", 4)
             if type(paths) is not int or paths < 1:
-                raise ValueError("/16 需要正整数 --paths")
+                raise ValueError("/16、/17 需要正整数 --paths")
         lr = options.get("lr")
         if mode == "random_rules":
             if lr is not None:
@@ -57,6 +69,8 @@ def resolve(config, dataset, folds, base):
         options = dict(stages=steps, checkpoint=str(path))
         if mode != "pair":
             options["mode"] = mode
+        if mode == "subgraphs":
+            options["exploration"] = exploration
     return {**config, "counterfactual": options}
 
 
@@ -102,8 +116,9 @@ def learn(config, records, graphs, context, directory):
                  train=fit_idx.tolist(), meta=meta_idx.tolist())
     (directory / "meta_split.json").write_text(json.dumps(split) + "\n", encoding="utf-8")
     if options.get("mode", "pair") != "pair":
-        return search_rules(options, settings["seed"], graphs, [records[i] for i in fit_idx],
-                            [records[i] for i in meta_idx], context, directory)
+        search = search_subgraphs if options["mode"] == "subgraphs" else search_rules
+        return search(options, settings["seed"], graphs, [records[i] for i in fit_idx],
+                      [records[i] for i in meta_idx], context, directory)
     train = PairStates(graphs, [records[i] for i in fit_idx], settings["batch_size"])
     meta = PairStates(graphs, [records[i] for i in meta_idx], settings["batch_size"])
     y = torch.tensor([r.label for r in records], device=device)
@@ -160,11 +175,19 @@ def cut_loader(policy, graphs, rows, settings, directory, split, *, shuffle=Fals
     return fixed_loader(rows, graphs.graphs, settings, masks, shuffle=shuffle)
 
 
-def frozen_policy(path, context, device, mode="pair"):
+def frozen_policy(path, context, device, mode="pair", *, exploration=None, seed=42):
     saved = torch.load(Path(path), map_location="cpu", weights_only=True)
     check_context(saved, context, path)
     if saved.get("mode", "pair") != mode:
         raise ValueError("切分权重与当前策略模式不一致")
+    if mode == "subgraphs":
+        expected = "shared" if exploration == "random" else exploration
+        check_context(saved, dict(exploration=expected), path)
+        center = saved["center"]
+        if center.shape != (PARAMETERS,) or not torch.isfinite(center).all():
+            raise ValueError("子图策略的中心参数形状或数值异常")
+        policy = dict(exploration=exploration, center=center, seed=seed)
+        return policy, dict(subgraph_policy=policy, policy_episode=saved["episode"])
     if mode != "pair":
         rules = [key for key, keep in zip(saved["rules"], saved["restore"], strict=True) if keep]
         return None, dict(restored_rules=rules, policy_episode=saved["episode"])

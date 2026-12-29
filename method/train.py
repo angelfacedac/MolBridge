@@ -18,6 +18,7 @@ import yaml
 
 from .cut_analysis import PredictorCuts, compare_cuts, describe_brics, record_pretraining
 from .counterfactual import experiment as counterfactual
+from .counterfactual.extraction import subgraph_loader
 from .counterfactual.policy import CutPolicy
 from .counterfactual.wl import WLGraphs
 from .data import make_loader, prepare_molecule_cache, read_pairs
@@ -266,7 +267,10 @@ def evaluate_checkpoint(path, data_root, device, *, output_dir=None, fixed_masks
         cutter.load_state_dict(saved["wl_policy"])
         graphs = WLGraphs(cache, device)
     for split, rows in records.items():
-        if "wl_policy" in saved:
+        if "subgraph_policy" in saved:
+            loader = subgraph_loader(saved["subgraph_policy"], WLGraphs(cache, device), rows, saved,
+                                     output_dir, split)
+        elif "wl_policy" in saved:
             loader = counterfactual.cut_loader(cutter, graphs, rows, saved, output_dir, split)
         else:
             loader = make_loader(rows, cache, saved)
@@ -494,18 +498,24 @@ def train_counterfactual(config, dataset, fold, data_root, directory, device):
     context = dict(dataset=dataset, fold=fold, num_classes=spec["num_classes"], train_sha256=hashes["train"])
     records, cache = prepare_splits(data_root, folder, ["train"], spec["num_classes"])
     mode = options.get("mode", "pair")
-    graphs = WLGraphs(cache, device) if 1 in options["stages"] or mode == "pair" else None
+    needs_graphs = 1 in options["stages"] or mode in ("pair", "subgraphs")
+    graphs = WLGraphs(cache, device) if needs_graphs else None
     if 1 in options["stages"]:
         path, stats = counterfactual.learn(config, records["train"], graphs, context, directory)
         if 2 not in options["stages"]:
             return {"policy": stats}
     else:
         path = options["checkpoint"]
-    policy, frozen = counterfactual.frozen_policy(path, context, device, mode)
+    policy, frozen = counterfactual.frozen_policy(
+        path, context, device, mode, exploration=options.get("exploration"), seed=settings["seed"]
+    )
     hashes.update(split_hashes(folder, ["val", *spec["test_splits"]]))
     write_json(directory / "split_hashes.json", hashes)
     val, val_cache = prepare_splits(data_root, folder, ["val"], spec["num_classes"])
-    if mode == "pair":
+    if mode == "subgraphs":
+        train_loader = subgraph_loader(policy, graphs, records["train"], settings, directory, "train")
+        val_loader = subgraph_loader(policy, WLGraphs(val_cache, device), val["val"], settings, directory, "val")
+    elif mode == "pair":
         train_loader = counterfactual.cut_loader(policy, graphs, records["train"], settings, directory,
                                                 "train", shuffle=True)
         val_loader = counterfactual.cut_loader(policy, WLGraphs(val_cache, device), val["val"], settings,

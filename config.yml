@@ -23,6 +23,7 @@ model:
 # 加 --alternating-rloo 运行 /14，每批交替更新两个网络，忽略分组与阶段设置。
 # /15 使用 --counterfactual，/16 使用 --global-rules 或 --random-rules（等预算对照）。
 # /16 的主路径数由 --paths 指定，默认 4。实际参数保存到运行配置的 counterfactual 段。
+# /17 使用 --subgraphs shared 或 independent，--paths 4 --sigma 0.05。random 对照复用 shared 权重。
 # 单独复跑完整图基线时设为 policy: null，省略 --brics。
 policy:
   mode: unified_softmax  # STOP 和两侧剩余桥边一起做 Softmax。

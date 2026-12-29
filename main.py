@@ -23,10 +23,13 @@ def main():
     variant.add_argument("--counterfactual", action="store_true", help="/15 用 Meta 上的反事实收益学习 BRICS 切分")
     variant.add_argument("--global-rules", action="store_true", help="/16 跨药物共享 BRICS 接回规则")
     variant.add_argument("--random-rules", action="store_true", help="/16 等拟合预算的随机规则对照")
-    parser.add_argument("--paths", type=int, help="/16 每次更新的主路径数 K，默认 4")
-    parser.add_argument("--episodes", type=int, help="/15、/16 策略更新次数")
-    parser.add_argument("--policy-lr", type=float, help="/15、/16 策略的 Adam 学习率")
-    parser.add_argument("--stages", nargs="+", type=int, help="/10 选阶段 1～3，/15、/16 选 1 学策略、2 训预测器")
+    variant.add_argument("--subgraphs", choices=["shared", "independent", "random"],
+                         help="/17 共享探索、独立探索或按共享策略匹配片段数的随机对照")
+    parser.add_argument("--sigma", type=float, help="/17 PGPE 各参数的扰动标准差，默认 0.05")
+    parser.add_argument("--paths", type=int, help="/16 主路径数或 /17 扰动方向数 K，默认 4")
+    parser.add_argument("--episodes", type=int, help="/15～17 策略更新次数")
+    parser.add_argument("--policy-lr", type=float, help="/15～17 策略的 Adam 学习率")
+    parser.add_argument("--stages", nargs="+", type=int, help="/10 选阶段 1～3，/15～17 选 1 学策略、2 训预测器")
     parser.add_argument("--reward-groups", nargs="+", type=int, help="第一阶段要训练的组号，如 0")
     parser.add_argument("--reward-dir", type=Path, help="第一阶段共享输出目录或第二阶段输入目录")
     parser.add_argument("--policy-checkpoint", type=Path, help="训练最终预测器时使用的策略权重")
@@ -36,24 +39,31 @@ def main():
         config = yaml.safe_load(stream)
 
     rules = args.global_rules or args.random_rules
-    counterfactual = args.counterfactual or rules
+    counterfactual = args.counterfactual or rules or args.subgraphs is not None
     if args.evaluate and (args.brics or args.alternating_rloo or counterfactual):
         parser.error("重评会自动沿用权重中保存的切分方式，请去掉训练变体参数。")
-    if args.paths is not None and not rules:
-        parser.error("--paths 仅用于 /16")
+    if args.paths is not None and not (rules or args.subgraphs):
+        parser.error("--paths 仅用于 /16、/17")
+    if args.sigma is not None and not args.subgraphs:
+        parser.error("--sigma 仅用于 /17")
+    if args.subgraphs and args.stages == [2] and any(
+        v is not None for v in (args.paths, args.sigma, args.policy_lr, args.episodes)
+    ):
+        parser.error("单独执行 /17 第二阶段时请去掉策略搜索参数")
     if not counterfactual and (args.episodes is not None or args.policy_lr is not None):
-        parser.error("--episodes 和 --policy-lr 仅用于 /15、/16")
+        parser.error("--episodes 和 --policy-lr 仅用于 /15～17")
     if counterfactual:
         if args.reward_groups is not None or args.reward_dir is not None:
-            parser.error("/15、/16 不使用奖励预测器分组")
+            parser.error("/15～17 不使用奖励预测器分组")
         options = config.setdefault("counterfactual", {})
-        if rules:
+        if args.subgraphs:
+            options.update(mode="subgraphs", exploration=args.subgraphs)
+        elif rules:
             options["mode"] = "random_rules" if args.random_rules else "global_rules"
-            if args.paths is not None:
-                options["paths"] = args.paths
         elif options.get("mode", "pair") != "pair":
             parser.error("--counterfactual 对应 /15，请检查配置中指定的模式")
         for name, value in (("stages", args.stages), ("episodes", args.episodes), ("lr", args.policy_lr),
+                            ("paths", args.paths), ("sigma", args.sigma),
                             ("checkpoint", str(args.policy_checkpoint.resolve()) if args.policy_checkpoint else None)):
             if value is not None:
                 options[name] = value

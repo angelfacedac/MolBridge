@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .ridge import Proxy
+from .ridge import Proxy, refit_ce
 
 
 def rule_order(graphs, train):
@@ -109,15 +109,7 @@ class RuleScorer:
         projected = self.proxy.project(self.graphs, keys.flatten(0, 1)).view(*masks.shape, -1)
         first, second = projected.chunk(2, dim=-1)
         pairs = (first[:, self.left] + second[:, self.right]).relu_()
-        train = pairs[:, :len(self.labels)]
-        meta = pairs[:, len(self.labels):]
-        # 一条规则会同时改变许多行，不能复用 /15 的单行更新。
-        xt = train.transpose(1, 2)
-        factor = torch.linalg.cholesky(xt @ train + self.eye)
-        weights = torch.cholesky_solve(xt @ self.labels, factor)
-        logits = meta @ weights
-        return F.cross_entropy(logits.transpose(1, 2), self.targets.expand(len(actions), -1),
-                               reduction="none").mean(1)
+        return refit_ce(pairs, self.labels, self.targets, self.eye)
 
     @torch.no_grad()
     def __call__(self, actions):

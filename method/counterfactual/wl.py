@@ -89,12 +89,16 @@ class WLGraphs:
         self.place = 1 << torch.arange(len(local_bits), device=device)
         self.colors = torch.tensor(colors, device=device)
 
-    def counts(self, drug, removed):
+    def counts(self, drug, removed, *, keep=None):
         """同一批中每行各自选一个分子和切法，返回未归一化的 [行数,2048]。"""
         # 将分子掩码压缩为每个原子的局部查表下标。
         active = (self.bits[drug] & removed[:, None, None]) != 0
         rows = self.offsets[drug] + (active * self.place).sum(-1)
-        buckets = self.colors[rows].flatten(1)
+        colors = self.colors[rows]
+        if keep is not None:
+            # /17 已切断子图边界，未选中的原子和补位原子一样不参与计数。
+            colors = colors.masked_fill(~keep.unsqueeze(-1), BINS)
+        buckets = colors.flatten(1)
         hist = torch.zeros(len(rows), BINS + 1, device=self.device)
         hist.scatter_add_(1, buckets, torch.ones_like(buckets, dtype=hist.dtype))
         return hist[:, :BINS]
