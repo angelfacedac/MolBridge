@@ -1,0 +1,16 @@
+# INV-005/OPT-001/1 · 只读取 Deng 第 0 折 train.csv
+data_root: data
+output_root: runs
+device: auto
+
+model:
+  hidden_dims: [512, 256]
+  dropout: 0.1
+training:
+  seed: 42
+  batch_size: 4096
+  epochs: 50
+  warmup_epochs: 5
+  learning_rates: [0.0005, 0.001, 0.002, 0.005]
+  weight_decay: 0.01
+  clip_norm: 1.0

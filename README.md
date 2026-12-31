@@ -1,4 +1,24 @@
-# MolBridge · INV-004/OPT-004
+# MolBridge · INV-005/OPT-001
+
+## /1 从有序结构配对预测 DDI 事件分布
+
+`reward.py` 单独训练奖励模型。只读 `data/Deng/0/train.csv`，用 /15 的分层划分还原 20,844 个 Train 和 5,212 个 Meta 药对。原始 Val 和 Test 留给后续药对级实验。
+
+```bash
+python reward.py --prepare-only                    # 核对模式数和两条基线
+python reward.py --lr 0.001 --device cuda:0       # 只训练一组
+python reward.py                                   # 按 reward.yml 顺序训练四组
+python reward.py --evaluate "$BEST_PT"             # 从最佳权重重评 Meta
+```
+
+在不同设备分别训练时，每次用 `--lr` 指定一组。训练完成后，用 `python reward.py --evaluate "$PT1" "$PT2" "$PT3" "$PT4"` 按各自保存的最低 Meta CE 选出一组并重评。可用 `--data-root`、`--output-root` 替换数据和运行目录。
+
+1. **模式与输入。** 按 AN-003 从两侧 BRICS 连通片段组合生成有序配对，每个药对内去重。Train 和 Meta 分别保留支持度 ≥ 2 的模式，允许重复出现同一药物。标准划分得到 971,796 条训练模式、200,399 条 Meta 模式。首次运行在 `data/Deng/0/pattern_reward.npz` 缓存模式计数和 11,007 种子结构的 ECFP6 计数指纹。输入按 drug1、drug2 顺序拼接，每侧 2,048 维，保留内部原子和键，不添加断键标记。
+2. **训练。** 以全部 Train 药对的标签分布为先验 $\pi$。模式命中 $n$ 次，各标签计数为 $n_c$，方案 B 使用 $d=\max_c(n_c-n\pi_c)$，目标概率为 $(d n_c/n+\pi_c)/(d+1)$。MLP 对每条模式等权计算软标签交叉熵。默认 AdamW，训练 50 轮，前 5 轮预热，随后余弦衰减。
+3. **选模。** 每轮按 Meta 原始命中次数加权计算交叉熵，取最小值，同分保留首次。每组只保留 `best.pt`，同时记录 `config.yml`、`run.json`、`history.csv`。运行目录的 `selection.json` 指向选中权重。`metrics.json` 对比模型、全局先验和方案 B 查表，未入库的模式查表时回退到先验。
+4. **读结果。** `ce` 按命中次数加权，`pattern_ce` 对模式等权。ACC 和 Macro-F1 逐次命中计分。分组包括已入库、未入库（Train 单次或未见）、高纯度、纯度 100% 的两档支持度及 `disjoint`。最后一组只保留已入库模式中两侧药物均未参与该模式任何 Train 命中的 Meta 记录。
+
+## 早期实验 · INV-004/OPT-004
 
 MolBridge 根据两种药物的 SMILES 预测相互作用事件类型。输入 CSV 的列名为 `smile_1,smile_2,label`，标签从 0 开始。内置 Deng、Ryu 及 inductive 划分，数据位于根目录的 `data/`。
 
