@@ -49,13 +49,15 @@ class Candidates:
             ids = torch.arange(start, end, device=self.left.fps.device)
             yield ids
 
-    def state(self, selected, embeddings):
+    def regions(self, selected):
         pair_mask = selected.view(len(selected), -1, self.width)
         return torch.cat((
             *self.left.regions(pair_mask.any(2)),
             *self.right.regions(pair_mask.any(1)),
-            selected.float() @ embeddings,
         ), dim=1)
+
+    def state(self, selected, embeddings):
+        return torch.cat((self.regions(selected), selected.float() @ embeddings), dim=1)
 
     def describe(self, index):
         i, j = divmod(index, self.width)
@@ -91,7 +93,7 @@ class PatternPolicy(nn.Module):
     def forward(self, pair, embeddings, selected, *, keys=None):
         """每行一个状态。第 0 列是 STOP，后面依次是模式 0 到 N-1。"""
         state = self.state(pair.state(selected, embeddings))
-        # D([u,h]) 的线性部分同样拆开。所有候选仍共享一次 Softmax。
+        # D([u,h]) 的线性部分同样拆开。第 0 列始终保留固定 0 分的 STOP。
         layer = self.score[0]
         context = F.linear(state, layer.weight[:, :128], layer.bias)
         if keys is None:

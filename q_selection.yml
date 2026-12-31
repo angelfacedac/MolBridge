@@ -1,0 +1,21 @@
+# INV-005/OPT-002/2 · Deng 第 0 折。STOP 固定为 0，直接比较累计回报。
+algorithm: double_dqn
+device: auto
+data_root: data
+output_root: runs
+reward_checkpoint: runs/inv-005-opt-001-1-deng0-bs4096-extra-20261231-231208/gpu3-lr0.00125/pattern-reward-20261231-231214-ctturtz4/lr-0.00125/best.pt
+reward_sha256: c9fcc086b82915013a7e3617ab4ac681c4eae74e797af28ece76ca7319185f1b
+normalize_candidates: false
+training:
+  seed: 42
+  epochs: 50
+  samples: 8
+  cost: 0.05
+  epsilon_start: 0.20
+  epsilon_end: 0.05
+  # 以下为初始设置，学习率由启动命令指定。
+  lr: null
+  batch_size: 64         # 每次更新从回放池抽出的单步经验数
+  replay_capacity: 100000
+  update_every: 8        # 每 8 个药对更新一次，回放池需已满一个 batch
+  target_sync: 500       # 每 500 次 Adam 更新后同步目标网络

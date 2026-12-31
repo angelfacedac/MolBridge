@@ -1,4 +1,4 @@
-"""INV-005/OPT-002/1。冻结奖励模型，用原始 Train（含 Meta）训练选择策略。"""
+"""INV-005/OPT-002。冻结奖励模型，用原始 Train（含 Meta）训练选择策略。"""
 
 import csv
 import json
@@ -15,6 +15,7 @@ from ..data import read_pairs
 from ..metrics import score_predictions, write_predictions
 from ..stages import sha256
 from ..train import code_revision, write_json
+from . import double_dqn
 from .data import CLASSES, reward_split
 from .model import load_reward
 from .rollout import accumulate, predict
@@ -125,13 +126,19 @@ def selection_metrics(labels, predictions, first, lengths):
 def fit(task, policy, config, val, output):
     settings = config["training"]
     optimizer = torch.optim.Adam(policy.parameters(), lr=settings["lr"])
+    trainer = None
+    if config.get("algorithm") == "double_dqn":
+        trainer = double_dqn.DoubleDQN(task, policy, optimizer, settings)
     best = -1
     writer = None
     checkpoint = output / "best.pt"
     with (output / "history.csv").open("w", newline="", encoding="utf-8") as stream:
         for epoch in range(1, settings["epochs"] + 1):
             start = perf_counter()
-            train = task.train_epoch(policy, optimizer, settings)
+            if trainer is None:
+                train = task.train_epoch(policy, optimizer, settings)
+            else:
+                train = trainer.train_epoch(epoch)
             metrics = task.evaluate(policy, val)
             if not math.isfinite(metrics["loss"]):
                 raise FloatingPointError("验证集交叉熵非有限")
@@ -158,13 +165,21 @@ def run(config, output, *, evaluate=None, split="val"):
     settings = config["training"]
     if type(config["normalize_candidates"]) is not bool:
         raise ValueError("normalize_candidates 必须是布尔值")
+    algorithm = config.get("algorithm", "policy_gradient")
+    if algorithm not in ("policy_gradient", "double_dqn"):
+        raise ValueError("未知的选择算法")
+    if algorithm == "double_dqn" and config["normalize_candidates"]:
+        raise ValueError("Q 值直接估计累计回报，不支持候选数校正")
     if not evaluate:
-        samples = settings["samples"]
-        if samples is not None and (type(samples) is not int or samples < 2):
-            raise ValueError("samples 需为至少 2 的整数，或 null 表示全枚举")
         for key in ("batch_size", "epochs"):
             if type(settings[key]) is not int or settings[key] < 1:
                 raise ValueError(f"训练需指定正整数 {key}")
+        if algorithm == "double_dqn":
+            double_dqn.validate(settings)
+        else:
+            samples = settings["samples"]
+            if samples is not None and (type(samples) is not int or samples < 2):
+                raise ValueError("samples 需为至少 2 的整数，或 null 表示全枚举")
         lr = settings["lr"]
         if not lr or not math.isfinite(lr) or lr < 0:
             raise ValueError("训练需指定正学习率 lr")
@@ -187,6 +202,8 @@ def run(config, output, *, evaluate=None, split="val"):
     try:
         best = evaluate or fit(task, policy, config, records, output)
         state = torch.load(best, map_location="cpu", weights_only=True)
+        if state["config"].get("algorithm", "policy_gradient") != algorithm:
+            raise ValueError("不能跨选择算法加载策略权重")
         if state["source"] != task.source:
             raise ValueError("策略权重的数据或奖励模型与当前配置不一致")
         if state["config"]["normalize_candidates"] != policy.normalize_candidates:
