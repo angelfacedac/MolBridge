@@ -1,6 +1,28 @@
-# MolBridge · INV-005/OPT-001
+# MolBridge · INV-005/OPT-002
 
-## /1 从有序结构配对预测 DDI 事件分布
+## /1 为每个药对选择结构模式
+
+仅用于 Deng 第 0 折。`selection.yml` 默认指向 4090 上 OPT-001/1 第 6 轮的冻结奖励模型，加载时核对 SHA-256、数据划分和指纹版本。换位置后可用 `--reward-checkpoint` 指向相同文件。训练前指定学习率、药对批量和轮数。
+
+```bash
+python select_patterns.py --lr "$LR" --batch-size "$BATCH_SIZE" --epochs "$EPOCHS" --device cuda:0
+python select_patterns.py --evaluate "$BEST_PT" --split val
+python select_patterns.py --evaluate "$BEST_PT" --split test
+```
+
+1. **选择。** 在原训练集的 26,056 个药对上训练。每个药对枚举两侧全部有序 BRICS 子结构配对，包括奖励模型训练库之外的模式。策略根据两侧已覆盖和剩余原子的 ECFP6 计数、已选配对向量之和，为剩余配对打分。从首步起，固定 0 分的 STOP 与所有候选一起做 Softmax。同一条模式只选一次，不设步数上限。
+2. **训练。** 采样一条主路径，每步单独计入回报为 0 的 STOP。默认比较至多 8 条继续选择的路径，见下文。累计回报为真实标签的交叉熵下降量减去每条新增模式的 0.05 成本。固定优势后累加各步策略梯度，每个 batch 对药对取平均，执行一次 Adam 更新。
+3. **预测。** 贪心选择，剩余最高分不大于 0 时停止。只用选出的模式预测，将各自的对数概率减去对数先验后相加，再加回一次对数先验。空集直接用先验。先验只取自训练奖励模型的 20,844 个 Train 药对。验证集整体 ACC 最高的首个权重保存为 `best.pt`。只有显式重评才读取 Test。
+4. **结果。** 每次运行保存实际生效的配置 `config.yml`、来源 `run.json`、`metrics.json`、`predictions.csv` 和同序的 `patterns.jsonl`。每条解释按选择顺序列出两侧 SMARTS 及其所有命中原子（按输入 SMILES 的 RDKit 编号，从 0 开始）。训练另存 `history.csv`。整体 ACC 含空集，`empty_rate` 和 `empty_accuracy` 单独描述空集。`first_accuracy`、`nonempty_accuracy` 分别统计非空药对首条和最终集合的 ACC，`corrected` 和 `regressed` 记录由错变对和由对变错的数量。分母为零的 ACC 记为 null。
+
+### 如何控制计算量
+
+每一步都给全量候选打分，复用单侧投影和候选编码。决定是否停止时，STOP 始终以真实策略概率参与比较，首步直接停止也会计算继续选择的回报。
+
+- **反事实路径数。** `--samples K` 默认为 8。剩余模式不超过 K 时直接枚举，否则从「继续选」的条件分布中有放回抽 K 次，各自续采至终点。主路径若继续，复用它作为其中一条。STOP 的回报已知，单列且无需续采。设继续的概率为 $m$，则基线估计为 $m$ 乘以这 K 条路径的平均回报。计算某条采样路径的优势时，基线只用另外 K−1 条，按采样概率修正梯度。设 `training.samples: null` 可全程枚举。
+- **停止倾向。** 默认 STOP 得分为 0，模式用原始得分。候选很多时可能采样出很长的路径。可选 `--normalize-candidates` 在训练和贪心推理时将每个模式得分减去剩余模式数的自然对数。原始得分都为 0 时，校正后 STOP 的概率为 1/2。该选项会改变策略。重评时用 `--config "$RUN/config.yml"` 沿用该次设置。
+
+## INV-005/OPT-001/1 从有序结构配对预测 DDI 事件分布
 
 `reward.py` 单独训练奖励模型。只读 `data/Deng/0/train.csv`，用 /15 的分层划分还原 20,844 个 Train 和 5,212 个 Meta 药对。原始 Val 和 Test 留给后续药对级实验。
 

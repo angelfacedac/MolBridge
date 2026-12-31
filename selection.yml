@@ -1,0 +1,17 @@
+# INV-005/OPT-002/1 · Deng 第 0 折。首步起允许 STOP，空集使用 Train 先验。
+device: auto
+data_root: data
+output_root: runs
+reward_checkpoint: runs/inv-005-opt-001-1-deng0-bs4096-extra-20261231-231208/gpu3-lr0.00125/pattern-reward-20261231-231214-ctturtz4/lr-0.00125/best.pt
+reward_sha256: c9fcc086b82915013a7e3617ab4ac681c4eae74e797af28ece76ca7319185f1b
+# 开启后从每个候选得分减去 log(剩余模式数)，STOP 仍为 0。训练与推理一致。
+normalize_candidates: false
+training:
+  # STOP 始终单独计算。剩余候选不超过 samples 时全枚举，null 表示始终全枚举。
+  samples: 8
+  seed: 42
+  cost: 0.05
+  # 三个训练参数待测速后确定，可由命令行覆盖。
+  lr: null
+  batch_size: null
+  epochs: null

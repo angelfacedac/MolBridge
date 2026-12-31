@@ -1,7 +1,9 @@
 """AN-003 的有序配对使用 BRICS 可生成的结构，不在原图上放宽匹配。"""
 
+import json
 import re
 
+import numpy as np
 from rdkit import Chem
 from rdkit.Chem import BRICS, rdFingerprintGenerator
 
@@ -59,16 +61,20 @@ def _token(match):
     return f"[{symbol}{charge - 4:+d}]"
 
 
-def substructures(smiles):
-    """返回该药物的规范 SMARTS 集合。相同结构在同一药物中只记一次。"""
+def _canonical_molecule(smiles):
     mol = Chem.MolFromSmiles(smiles)
     if mol is None or not mol.GetNumAtoms():
         raise ValueError(f"无效的 SMILES {smiles!r}")
-    mol = Chem.MolFromSmiles(Chem.MolToSmiles(mol))
-    mol = Chem.RenumberAtoms(mol, list(Chem.CanonicalRankAtoms(mol)))
+    canonical = Chem.MolToSmiles(mol)
+    order = json.loads(mol.GetProp("_smilesAtomOutputOrder"))
+    mol = Chem.MolFromSmiles(canonical)
+    permutation = list(Chem.CanonicalRankAtoms(mol))
+    return Chem.RenumberAtoms(mol, permutation), [order[i] for i in permutation]
+
+
+def _occurrences(mol):
     atoms = [_atom_key(a) for a in mol.GetAtoms()]
     bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx(), b.GetBondType()) for b in mol.GetBonds()]
-    keys = set()
     for selected in _connected_atoms(mol):
         graph = Chem.RWMol()
         indices = {i: graph.AddAtom(atoms[i]) for i in selected}
@@ -76,8 +82,29 @@ def substructures(smiles):
             if i in indices and j in indices:
                 graph.AddBond(indices[i], indices[j], kind)
         code = Chem.MolToSmiles(graph, allBondsExplicit=True)
-        keys.add(re.sub(r"\[(\d+)\*\]", _token, code))
-    return keys
+        yield re.sub(r"\[(\d+)\*\]", _token, code), selected
+
+
+def substructures(smiles):
+    """返回该药物的规范 SMARTS 集合。相同结构在同一药物中只记一次。"""
+    mol, _ = _canonical_molecule(smiles)
+    return {key for key, _ in _occurrences(mol)}
+
+
+def atom_features(smiles):
+    """保留同一模式的全部位置和完整分子的逐中心 ECFP，按输入 SMILES 的 RDKit 原子编号。"""
+    mol, order = _canonical_molecule(smiles)
+    positions = {}
+    for key, selected in _occurrences(mol):
+        positions.setdefault(key, set()).update(order[i] for i in selected)
+    info = rdFingerprintGenerator.AdditionalOutput()
+    info.AllocateBitInfoMap()
+    _MORGAN.GetCountFingerprint(Chem.MolFromSmiles(smiles), additionalOutput=info)
+    centers = np.zeros((len(order), FP_SIZE), dtype=np.float32)
+    for bit, hits in info.GetBitInfoMap().items():
+        for atom, _ in hits:
+            centers[atom, bit] += 1
+    return positions, centers
 
 
 def fingerprint(key):

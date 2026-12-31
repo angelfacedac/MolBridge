@@ -131,8 +131,8 @@ def build_data(train_records, meta_records, source):
                        _histogram(meta, meta_y, disjoint))
 
 
-def load_data(data_root):
-    """复用 /15 的确定性划分。多进程搜索共用缓存，文件完整写完后再发布。"""
+def reward_split(data_root):
+    """复用 /15 的确定性划分，奖励模型和选择策略共用来源校验。"""
     path = Path(data_root) / "Deng" / "0" / "train.csv"
     records = read_pairs(path, CLASSES)
     train, meta = meta_indices(records, CLASSES)
@@ -142,7 +142,12 @@ def load_data(data_root):
         "train_indices_sha256": hashlib.sha256(train.astype("<i8").tobytes()).hexdigest(),
         "meta_indices_sha256": hashlib.sha256(meta.astype("<i8").tobytes()).hexdigest(),
     }
-    cache = path.with_name("pattern_reward.npz")
+    return records, train, meta, source
+
+
+def load_data(data_root):
+    records, train, meta, source = reward_split(data_root)
+    cache = Path(data_root) / "Deng" / "0" / "pattern_reward.npz"
     with FileLock(str(cache) + ".lock"):
         try:
             with np.load(cache, allow_pickle=False) as arrays:
