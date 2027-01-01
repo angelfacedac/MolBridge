@@ -16,10 +16,11 @@ import yaml
 
 import select_q
 from method.patterns import double_dqn as dqn
+from method.patterns import rollout
 from method.patterns.data import reward_split
 from method.patterns.model import PatternReward
 from method.patterns.selection import Candidates, Molecule, PatternPolicy
-from method.patterns.selection_training import run
+from method.patterns.selection_training import run, write_prefix_metrics
 from method.stages import sha256
 
 
@@ -92,6 +93,85 @@ class DoubleDQNTests(unittest.TestCase):
         self.settings["epochs"] = 1
         self.assertEqual(dqn.epsilon_for_epoch(self.settings, 1), .2)
 
+    def test_three_selections_still_try_eight_actions_per_state(self):
+        self.settings["max_patterns"] = 3
+        self.constant_q(1.)
+        for epsilon in (0., 1.):
+            with self.subTest(epsilon=epsilon):
+                self.replay = dqn.Replay(100, 42)
+                gain, length, added = self.episode(self.large, epsilon=epsilon)
+                self.assertEqual((length, added), (3, 24))
+                order = self.replay.items[0].history
+                self.assertEqual(len(set(order)), 3)
+                _, scores = rollout.selected_scores(self.large, self.reward, self.prior, order)
+                expected = scores.log_softmax(0)[1] - self.prior[1] - 3 * .05
+                self.assertAlmostEqual(gain, expected.item(), places=6)
+                for depth in range(3):
+                    trials = [t for t in self.replay.items if t.depth == depth]
+                    self.assertEqual(len({t.action for t in trials}), 8)
+                    self.assertEqual(trials[0].after, order[:depth + 1])
+                    self.assertTrue(all(t.action not in t.before for t in trials))
+
+    def test_terminal_counterfactual_has_no_future_value(self):
+        self.constant_q(2.)
+        target = deepcopy(self.online)
+        # 同一药对混合不同深度。主路径在第二条后 STOP，试选的第三条仍有即时奖励。
+        batch = [dqn.Transition(0, (0, 1), 1, 2, .25),
+                 dqn.Transition(0, (0, 1), 2, 3, -.5),
+                 dqn.Transition(0, (0, 1), 2, 2, .75)]
+        capped = dqn.targets(self.online, target, [self.pair] * 3, batch, max_patterns=3)
+        torch.testing.assert_close(capped, torch.tensor([2.25, -.5, .75]))
+        uncapped = dqn.targets(self.online, target, [self.pair] * 3, batch)
+        torch.testing.assert_close(uncapped, torch.tensor([2.25, 1.5, 2.75]))
+        with patch.object(self.online, "encode", side_effect=AssertionError("已终止")):
+            final = dqn.targets(self.online, target, [self.pair] * 2, batch[1:], max_patterns=3)
+        torch.testing.assert_close(final, torch.tensor([-.5, .75]))
+
+    def test_one_step_optimizer_uses_only_immediate_reward_at_cap(self):
+        self.constant_q(1.)
+        task = SimpleNamespace(records=[0], candidates=lambda _: self.pair)
+        self.settings.update(batch_size=1, max_patterns=3)
+        optimizer = torch.optim.Adam(self.online.parameters(), lr=.0001)
+        trainer = dqn.DoubleDQN(task, self.online, optimizer, self.settings)
+        trainer.replay.add(dqn.Transition(0, (0, 1), 2, 3, -.5))
+        # Q=1, Y=-0.5，Huber(1.5)=1。若错误计入未来收益，Y 将变为 0.5。
+        self.assertAlmostEqual(trainer.update(), 1.)
+        self.assertLess(self.online.score[-1].bias.item(), 1.)
+        self.assertTrue(all(p.grad is None for p in trainer.target.parameters()))
+
+    def test_greedy_limits_and_prefixes_match_independent_predictions(self):
+        self.constant_q(1.)
+        order, _, scores = rollout.predict(self.online, self.reward, self.pair, self.prior)
+        self.assertEqual(len(order), 4)
+        prefixes, full = rollout.prefix_scores(self.pair, self.reward, self.prior, order)
+        torch.testing.assert_close(full, scores)
+        for k in (1, 2, 3):
+            cut, _, scores = rollout.predict(self.online, self.reward, self.pair, self.prior,
+                                             max_patterns=k)
+            self.assertEqual(cut, order[:k])
+            self.assertEqual(prefixes[k-1], scores.argmax().item())
+            logp = self.reward(self.pair.fingerprints(torch.tensor(cut))).double().log_softmax(1)
+            torch.testing.assert_close(scores, logp.sum(0) - (k - 1) * self.prior)
+        self.settings["max_patterns"] = 3
+        small = Candidates(Molecule("C", "cpu"), Molecule("N", "cpu"))
+        self.assertEqual(self.episode(small)[1:], (1, 1))
+        self.constant_q(0.)
+        self.assertEqual(self.episode(self.large), (0, 0, 8))
+        order, initial, scores = rollout.predict(self.online, self.reward, self.pair, self.prior,
+                                                max_patterns=3)
+        self.assertEqual((order, initial), ([], None))
+        torch.testing.assert_close(scores, self.prior)
+
+    def test_prefix_report_keeps_early_stop_and_counts_both_changes(self):
+        choices = [([], []), ([0], [0]), ([0, 1, 2, 3], [1, 1, 0]), ([3, 2, 1, 0], [1, 0, 1])]
+        with tempfile.TemporaryDirectory() as folder:
+            write_prefix_metrics(Path(folder), torch.tensor([0, 1, 1, 1]), [0, 0, 1, 0], choices)
+            report = json.loads((Path(folder) / "prefix_metrics.json").read_text())
+        self.assertEqual([row["accuracy"] for row in report.values()], [.75, .5, .5])
+        self.assertEqual(report["3"]["mean_count"], 1.75)
+        self.assertEqual(report["3"]["corrected_by_full"], 1)
+        self.assertEqual(report["3"]["regressed_by_full"], 1)
+
     def test_compact_replay_matches_dense_action_values_and_gradients(self):
         pairs = [self.pair, self.large, self.pair]
         prefixes = [(), (0, 5), (2,)]
@@ -155,7 +235,8 @@ class DoubleDQNTests(unittest.TestCase):
     def test_invalid_settings(self):
         for changes in (dict(epsilon_start=1.1), dict(epsilon_end=-1), dict(epsilon_end=.5),
                         dict(target_sync=0), dict(update_every=-1), dict(samples=None),
-                        dict(replay_capacity=63)):
+                        dict(replay_capacity=63), dict(max_patterns=0), dict(max_patterns=-1),
+                        dict(max_patterns=2.5), dict(max_patterns=True)):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 dqn.validate(dict(self.settings, **changes))
 
@@ -214,7 +295,44 @@ class DoubleDQNRunTests(unittest.TestCase):
             (data / "test.csv").write_bytes((data / "val.csv").read_bytes())
             select_q.main([*args, "--evaluate", str(checkpoint), "--split", "test"])
             replay, = [p for p in (root / "out").iterdir() if p != output]
-            for filename in ("metrics.json", "patterns.jsonl", "predictions.csv"):
+            for filename in ("metrics.json", "patterns.jsonl", "predictions.csv", "prefix_metrics.json"):
                 self.assertEqual((output / filename).read_bytes(), (replay / filename).read_bytes())
             with self.assertRaisesRegex(ValueError, "不能跨选择算法"):
                 run(dict(best["config"], algorithm="policy_gradient"), root, evaluate=checkpoint)
+
+            # 用同一份微型数据检查 /3 的逐轮验证、选模和权重重评。
+            capped_root = root / "capped"
+            select_q.main([*args, "--output-root", str(capped_root), "--lr", ".0001",
+                           "--epochs", "1", "--max-patterns", "3", "--update-every", "64"])
+            capped, = capped_root.iterdir()
+            state = torch.load(capped / "best.pt", weights_only=True)
+            self.assertEqual(state["config"]["training"]["max_patterns"], 3)
+            self.assertEqual(state["val"]["four_plus_rate"], 0.)
+            self.assertEqual(state["val"], json.loads((capped / "metrics.json").read_text()))
+            select_q.main([*args, "--output-root", str(capped_root), "--evaluate", str(capped / "best.pt")])
+            loaded, = (p for p in capped_root.iterdir() if p != capped)
+            self.assertEqual(yaml.safe_load((loaded / "config.yml").read_text())["training"]["max_patterns"], 3)
+            self.assertEqual((capped / "patterns.jsonl").read_bytes(), (loaded / "patterns.jsonl").read_bytes())
+            with self.assertRaisesRegex(ValueError, "max_patterns"):
+                run(dict(config, training={"max_patterns": 4}), root, evaluate=capped / "best.pt")
+
+            # 构造不含上限字段的 /2 权重，令所有合法动作 Q=1，避免随机初始化提前停止。
+            best["config"]["training"].pop("max_patterns", None)
+            best["model"]["score.2.weight"].zero_()
+            best["model"]["score.2.bias"].fill_(1.)
+            old = root / "old.pt"
+            torch.save(best, old)
+            for k in (None, 3):
+                out = root / f"old-{k}"
+                extra = [] if k is None else ["--max-patterns", str(k)]
+                select_q.main([*args, "--evaluate", str(old), "--output-root", str(out), *extra])
+                folder, = out.iterdir()
+                meta = json.loads((folder / "run.json").read_text())
+                self.assertIsNone(meta["trained_max_patterns"])
+                self.assertEqual(meta["max_patterns"], k)
+                row = json.loads((folder / "patterns.jsonl").read_text().splitlines()[0])
+                self.assertEqual(len(row["patterns"]), k or 4)
+                if k is None:
+                    expected = row["prefix_predictions"][2]
+                else:
+                    self.assertEqual(row["prediction"], expected)

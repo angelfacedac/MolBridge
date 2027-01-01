@@ -1,4 +1,4 @@
-# INV-005/OPT-002/2 · Deng 第 0 折。STOP 固定为 0，直接比较累计回报。
+# INV-005/OPT-002/2、3 · Deng 第 0 折。STOP 固定为 0，直接比较累计回报。
 algorithm: double_dqn
 device: auto
 data_root: data
@@ -9,6 +9,7 @@ normalize_candidates: false
 training:
   seed: 42
   epochs: 50
+  max_patterns: null  # 每个药对最多选入几条模式。/2 不限，/3 设为 3。
   samples: 8
   cost: 0.05
   epsilon_start: 0.20

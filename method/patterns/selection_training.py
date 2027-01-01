@@ -12,19 +12,21 @@ import torch
 import yaml
 
 from ..data import read_pairs
-from ..metrics import score_predictions, write_predictions
+from ..metrics import classification_metrics, score_predictions, write_predictions
 from ..stages import sha256
 from ..train import code_revision, write_json
 from . import double_dqn
 from .data import CLASSES, reward_split
 from .model import load_reward
-from .rollout import accumulate, predict
+from .rollout import accumulate, greedy_order, prefix_scores
 from .selection import Candidates, Molecule, PatternPolicy
 
 
 class SelectionTask:
     def __init__(self, config):
         self.device = torch.device(config["device"])
+        self.double_dqn = config.get("algorithm") == "double_dqn"
+        self.max_patterns = config["training"].get("max_patterns")
         root = Path(config["data_root"])
         self.folder = root / "Deng" / "0"
         self.records, train, meta, source = reward_split(root)
@@ -75,14 +77,17 @@ class SelectionTask:
         policy.eval()
         scores, first, lengths = [], [], []
         choices = []
+        prefix_count = 3 if output is not None and self.double_dqn else 1
         for row in records:
             pair = self.candidates(row)
-            order, initial, logits = predict(policy, self.reward, pair, self.log_prior)
+            order = greedy_order(policy, pair, max_patterns=self.max_patterns)
+            prefixes, logits = prefix_scores(pair, self.reward, self.log_prior, order,
+                                             prefix_count=prefix_count)
             scores.append(logits)
-            first.append(-1 if initial is None else initial)
+            first.append(prefixes[0] if order else -1)
             lengths.append(len(order))
             if output is not None:
-                choices.append((initial, order))
+                choices.append((order, prefixes))
         labels = torch.tensor([row.label for row in records])
         metrics, predictions, probs = score_predictions(
             torch.stack(scores).cpu(), labels, collect_probabilities=True
@@ -91,16 +96,38 @@ class SelectionTask:
                                          torch.tensor(lengths)))
         if output is not None:
             write_predictions(output / "predictions.csv", records, predictions, probs)
+            if self.double_dqn:
+                write_prefix_metrics(output, labels, predictions, choices)
             with (output / "patterns.jsonl").open("w", encoding="utf-8") as stream:
-                for row, (initial, order), pred in zip(records, choices, predictions, strict=True):
+                for row, (order, prefixes), pred in zip(records, choices, predictions, strict=True):
                     pair = self.candidates(row)
                     example = {
                         "smile_1": row.smile_1, "smile_2": row.smile_2,
-                        "first_prediction": initial, "prediction": pred,
+                        "first_prediction": prefixes[0] if order else None, "prediction": pred,
                         "patterns": [pair.describe(i) for i in order],
                     }
+                    if self.double_dqn:
+                        example["prefix_predictions"] = prefixes
                     stream.write(json.dumps(example) + "\n")
         return metrics
+
+
+def write_prefix_metrics(output, labels, predictions, choices):
+    """比较保留前 k 条与执行完整策略，提前停止（含空集）时沿用最终预测。"""
+    full_hit = torch.tensor(predictions) == labels
+    report = {}
+    for k in (1, 2, 3):
+        truncated = [prefixes[k - 1] if len(order) > k else pred
+                     for (order, prefixes), pred in zip(choices, predictions, strict=True)]
+        hit = torch.tensor(truncated) == labels
+        report[str(k)] = {
+            **classification_metrics(labels.tolist(), truncated),
+            "pairs": len(labels),
+            "mean_count": sum(min(k, len(order)) for order, _ in choices) / len(labels),
+            "corrected_by_full": (~hit & full_hit).sum().item(),
+            "regressed_by_full": (hit & ~full_hit).sum().item(),
+        }
+    write_json(output / "prefix_metrics.json", report)
 
 
 def selection_metrics(labels, predictions, first, lengths):
@@ -170,6 +197,23 @@ def run(config, output, *, evaluate=None, split="val"):
         raise ValueError("未知的选择算法")
     if algorithm == "double_dqn" and config["normalize_candidates"]:
         raise ValueError("Q 值直接估计累计回报，不支持候选数校正")
+    if algorithm != "double_dqn" and settings.get("max_patterns") is not None:
+        raise ValueError("max_patterns 只适用于 Double DQN")
+    trained_limit = settings.get("max_patterns")
+    if evaluate is not None:
+        state = torch.load(evaluate, map_location="cpu", weights_only=True)
+        if state["config"].get("algorithm", "policy_gradient") != algorithm:
+            raise ValueError("不能跨选择算法加载策略权重")
+    if evaluate is not None and algorithm == "double_dqn":
+        # 旧版 /2 权重没有该字段。重评可以截短路径，不能越过训练时的终点。
+        trained_limit = state["config"]["training"].get("max_patterns")
+        limit = settings.get("max_patterns")
+        double_dqn.validate_limit(trained_limit)
+        double_dqn.validate_limit(limit)
+        if limit is None:
+            config = dict(config, training=dict(settings, max_patterns=trained_limit))
+        elif trained_limit is not None and limit > trained_limit:
+            raise ValueError("重评上限不能超过训练时的 max_patterns")
     if not evaluate:
         for key in ("batch_size", "epochs"):
             if type(settings[key]) is not int or settings[key] < 1:
@@ -197,13 +241,16 @@ def run(config, output, *, evaluate=None, split="val"):
         "hardware": torch.cuda.get_device_name(task.device) if task.device.type == "cuda" else str(task.device),
         "started": datetime.now().astimezone().isoformat(), "status": "running",
     }
+    if algorithm == "double_dqn":
+        provenance["trained_max_patterns"] = trained_limit
+        provenance["max_patterns"] = task.max_patterns
     (output / "config.yml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
     write_json(output / "run.json", provenance)
     try:
-        best = evaluate or fit(task, policy, config, records, output)
-        state = torch.load(best, map_location="cpu", weights_only=True)
-        if state["config"].get("algorithm", "policy_gradient") != algorithm:
-            raise ValueError("不能跨选择算法加载策略权重")
+        best = evaluate
+        if best is None:
+            best = fit(task, policy, config, records, output)
+            state = torch.load(best, map_location="cpu", weights_only=True)
         if state["source"] != task.source:
             raise ValueError("策略权重的数据或奖励模型与当前配置不一致")
         if state["config"]["normalize_candidates"] != policy.normalize_candidates:

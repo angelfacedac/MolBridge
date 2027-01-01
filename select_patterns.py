@@ -13,7 +13,7 @@ from method.patterns.selection_training import run
 
 def main(argv=None, *, double_dqn=False):
     default = "q_selection.yml" if double_dqn else "selection.yml"
-    parser = argparse.ArgumentParser(description="INV-005/OPT-002/2 · Double DQN" if double_dqn else __doc__)
+    parser = argparse.ArgumentParser(description="INV-005/OPT-002/2、3 · Double DQN" if double_dqn else __doc__)
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name(default))
     parser.add_argument("--device")
     parser.add_argument("--data-root", type=Path)
@@ -24,6 +24,7 @@ def main(argv=None, *, double_dqn=False):
     parser.add_argument("--epochs", type=int)
     overrides = ["lr", "batch_size", "epochs", "samples"]
     if double_dqn:
+        parser.add_argument("--max-patterns", type=int, help="每个药对最多选入几条模式，/3 用 3。重评默认沿用权重的上限")
         parser.add_argument("--samples", type=int, help="每个状态试选的模式数上限")
         parser.add_argument("--replay-capacity", type=int, help="回放池的最大经验条数")
         parser.add_argument("--update-every", type=int, help="每收集多少个药对更新一次")
@@ -44,6 +45,10 @@ def main(argv=None, *, double_dqn=False):
         config[name] = str(path.resolve())
     if (config.get("algorithm") == "double_dqn") != double_dqn:
         parser.error("配置中的算法与训练入口不一致")
+    if double_dqn and args.max_patterns is not None:
+        if args.max_patterns < 1:
+            parser.error("--max-patterns 必须为正整数")
+        config["training"]["max_patterns"] = args.max_patterns
     if not double_dqn and args.normalize_candidates is not None:
         config["normalize_candidates"] = args.normalize_candidates
     for key in overrides:

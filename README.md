@@ -1,5 +1,25 @@
 # MolBridge · INV-005/OPT-002
 
+## /3 每个药对最多选择三条模式
+
+沿用 /2 的 Double DQN 和冻结奖励模型。`--max-patterns 3` 限制每个药对最终选入的模式数。`--samples 8` 仍控制每一步并行试选多少个动作。首步可 STOP，空集按 Train 先验预测。主路径选满三条就结束，回放时任何分支试选到第三条都只用即时奖励更新 Q 值。
+
+在项目根目录使用 `cv` 环境，确认 `q_selection.yml` 中的奖励权重和 Deng 数据可用。以下分别重评 /2、从头训练 /3 和重评 /3。
+
+```bash
+# /2 不限条数的第 45 轮权重。一次重评可比较前 1、2、3 条与完整选择。
+run=runs/inv-005-opt-002-2-deng0-lr-20270101-023452
+python select_q.py --evaluate "$run/gpu1-lr0.0001/pattern-q-20270101-023453-r0bnylz9/best.pt" --split val
+
+# /3 训练与逐轮验证使用相同上限，按 Val ACC 选模
+python select_q.py --max-patterns 3 --lr 0.0001 --epochs 50 --device cuda:0
+python select_q.py --evaluate "$BEST_PT" --split val
+```
+
+配置项 `training.max_patterns` 为正整数或 `null`。默认训练沿用 /2 不限条数。重评默认继承权重的上限，旧版 /2 权重视为不限。指定更小的上限可单独导出截短后的预测和解释。`run.json` 的 `trained_max_patterns` 和 `max_patterns` 分别记录训练和本次执行的上限。
+
+`metrics.json` 报告实际策略的结果。`prefix_metrics.json` 将同一次选择分别截到前 1、2、3 条，提前停止的药对沿用最终预测，分母包含空集。`corrected_by_full` 和 `regressed_by_full` 分别统计从截短到完整选择后由错变对、由对变错的药对数。`patterns.jsonl` 中的 `prefix_predictions` 按顺序记录实际选出前至多三条时的预测，空集为 `[]`。
+
 ## /2 单步反事实选择与 Double DQN
 
 复用 /1 的 Deng 第 0 折、冻结奖励模型和先验。Q 网络接收相同的结构特征，输出每个模式的预期累计回报。启动前在项目环境安装 `requirements.txt` 中的依赖，确认 `q_selection.yml` 指向 OPT-001/1 第 6 轮的奖励权重。权重换位置时可用 `--reward-checkpoint` 覆盖路径。

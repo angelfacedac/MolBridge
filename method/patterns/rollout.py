@@ -7,12 +7,18 @@ def empty(pair, embeddings):
     return torch.zeros((1, pair.size), dtype=torch.bool, device=embeddings.device)
 
 
+def selection_limit(pair, max_patterns):
+    """主路径、反事实下一状态和贪心推理共用同一终止条件。"""
+    return pair.size if max_patterns is None else min(pair.size, max_patterns)
+
+
 @torch.no_grad()
-def path(policy, pair, embeddings, *, greedy, keys):
-    """返回按决策顺序选择的模式下标。若还有候选，路径末尾隐含一次 STOP。"""
+def path(policy, pair, embeddings, *, greedy, keys, max_patterns=None):
+    """按决策顺序返回已选模式，遇到 STOP、上限或候选耗尽时结束。"""
     selected = empty(pair, embeddings)
     order = []
-    while len(order) < pair.size:
+    limit = selection_limit(pair, max_patterns)
+    while len(order) < limit:
         logits = policy(pair, embeddings, selected, keys=keys)
         # STOP 排在最前，因此贪心决策时和 0 同分也停止。
         choice = logits.argmax(1) if greedy else torch.multinomial(logits.double().softmax(1), 1)
@@ -160,24 +166,38 @@ def accumulate(policy, reward, pair, log_prior, label, cost, batch_size, *, samp
 
 
 @torch.no_grad()
-def predict(policy, reward, pair, log_prior):
-    """策略先选完，冻结模型只对最终展示的有序模式计算证据。"""
+def greedy_order(policy, pair, *, max_patterns=None):
     embeddings = policy.encode(pair)
-    order = path(policy, pair, embeddings, greedy=True, keys=policy.action_keys(embeddings))
+    return path(policy, pair, embeddings, greedy=True, keys=policy.action_keys(embeddings),
+                max_patterns=max_patterns)
+
+
+def predict(policy, reward, pair, log_prior, *, max_patterns=None):
+    """策略先选完，冻结模型只对最终展示的有序模式计算证据。"""
+    order = greedy_order(policy, pair, max_patterns=max_patterns)
     first, scores = selected_scores(pair, reward, log_prior, order)
     return order, first, scores
 
 
-@torch.no_grad()
 def selected_scores(pair, reward, log_prior, order):
+    prefixes, scores = prefix_scores(pair, reward, log_prior, order, prefix_count=1)
+    return prefixes[0] if order else None, scores
+
+
+@torch.no_grad()
+def prefix_scores(pair, reward, log_prior, order, *, prefix_count=3):
+    """按原选择顺序复用同一批奖励模型输出，保留前几步的预测及完整得分。"""
     if not order:
-        return None, log_prior
+        return [], log_prior
     ids = torch.tensor(order, device=log_prior.device)
     scores = log_prior.clone()
     for i, chunk in enumerate(ids.split(4096)):
         fps = pair.fingerprints(chunk)
         log_probs = reward(fps).double().log_softmax(1)
         if i == 0:
-            first = log_probs[0].argmax().item()
+            prefixes = log_probs[:1]
+            if prefix_count > 1:
+                rest = (log_probs[:prefix_count] - log_prior).cumsum(0)[1:]
+                prefixes = torch.cat((prefixes, log_prior + rest))
         scores += (log_probs - log_prior).sum(0)
-    return first, scores
+    return prefixes.argmax(1).tolist(), scores

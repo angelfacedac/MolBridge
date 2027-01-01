@@ -1,4 +1,4 @@
-"""INV-005/OPT-002/2。只沿主路径前进，每个试选分支提供一条单步经验。"""
+"""INV-005/OPT-002/2、3。只沿主路径前进，每个试选分支提供一条单步经验。"""
 
 import random
 from collections import defaultdict
@@ -10,7 +10,7 @@ import torch
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from .rollout import empty
+from .rollout import empty, selection_limit
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +81,8 @@ def collect(online, reward, pair, log_prior, row, label, epsilon, settings, rng,
     remaining = list(range(pair.size))
     scores = log_prior
     history, steps = [], []
-    while remaining:
+    limit = selection_limit(pair, settings.get("max_patterns"))
+    while len(history) < limit:
         values = online(pair, embeddings, selected, keys=keys)[0]
         action, trials = choose_trials(values, remaining, epsilon, settings["samples"], rng)
         ids = torch.tensor(trials, device=scores.device)
@@ -149,12 +150,13 @@ def action_values(network, pairs, prefixes, actions, *, block_size=4096):
 
 
 @torch.no_grad()
-def targets(online, target, pairs, batch):
+def targets(online, target, pairs, batch, *, max_patterns=None):
     """γ=1。在线网络从全部合法动作中选，目标网络只对选中的动作估值。"""
     result = torch.tensor([item.reward for item in batch], device=pairs[0].left.fps.device)
     groups = defaultdict(list)
     for i, item in enumerate(batch):
-        if item.depth + 1 < pairs[i].size:
+        # 每个试选分支都恰好新增一条。即使主路径提前 STOP，也按该分支的深度判断。
+        if item.depth + 1 < selection_limit(pairs[i], max_patterns):
             groups[item.row].append(i)
     indices, choices = [], []
     for group in groups.values():
@@ -176,15 +178,21 @@ def targets(online, target, pairs, batch):
     return result
 
 
-def td_loss(online, target, task, batch):
+def td_loss(online, target, task, batch, *, max_patterns=None):
     pairs = [task.candidates(task.records[item.row]) for item in batch]
-    expected = targets(online, target, pairs, batch)
+    expected = targets(online, target, pairs, batch, max_patterns=max_patterns)
     predicted = action_values(online, pairs, [item.before for item in batch],
                               [item.action for item in batch])
     return F.huber_loss(predicted, expected)
 
 
+def validate_limit(limit):
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("max_patterns 需为正整数，或 null 表示不限")
+
+
 def validate(settings):
+    validate_limit(settings.get("max_patterns"))
     for key in ("samples", "replay_capacity", "update_every", "target_sync"):
         if type(settings[key]) is not int or settings[key] < 1:
             raise ValueError(f"{key} 必须为正整数")
@@ -208,7 +216,8 @@ class DoubleDQN:
     def update(self):
         batch = self.replay.sample(self.settings["batch_size"])
         self.optimizer.zero_grad(set_to_none=True)
-        loss = td_loss(self.online, self.target, self.task, batch)
+        loss = td_loss(self.online, self.target, self.task, batch,
+                       max_patterns=self.settings.get("max_patterns"))
         if not torch.isfinite(loss):
             raise FloatingPointError("Double DQN 的 Huber 损失非有限")
         loss.backward()
