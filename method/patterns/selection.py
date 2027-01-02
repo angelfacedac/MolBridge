@@ -74,12 +74,14 @@ class PatternPolicy(nn.Module):
                                    nn.ReLU(), nn.Linear(512, 128))
         self.score = nn.Sequential(nn.Linear(256, 128), nn.ReLU(), nn.Linear(128, 1))
 
-    def encode(self, pair):
+    def project(self, left_fps, right_fps):
         """拆开拼接后的第一层，单侧投影只算一次，仍逐对执行 ReLU。"""
         layer = self.pattern[1]
         wa, wb = layer.weight.split(FP_SIZE, dim=1)
-        left = F.linear(pair.left.fps, wa, layer.bias)
-        right = F.linear(pair.right.fps, wb)
+        return F.linear(left_fps, wa, layer.bias), F.linear(right_fps, wb)
+
+    def encode(self, pair):
+        left, right = self.project(pair.left.fps, pair.right.fps)
         blocks = []
         for ids in pair.blocks():
             hidden = left[ids // pair.width] + right[ids % pair.width]

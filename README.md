@@ -1,5 +1,21 @@
 # MolBridge · INV-005/OPT-002
 
+## /4 单模式全量枚举监督学习
+
+沿用 /3 单模式组的结构输入、Q 网络、首步 STOP 和冻结的第 6 轮奖励模型。使用 `cv` 环境和项目根目录下的 `q_full.yml`。默认用 Deng 第 0 折 Train + Meta 的 26,056 个药对，seed 42、Adam、学习率 0.0001、50 轮。
+
+```bash
+python select_q.py --config q_full.yml --device cuda:0
+python select_q.py --config "$RUN/config.yml" --evaluate "$RUN/best.pt" --split val
+python compare_q.py "$SINGLE_RUN" "$RUN"
+```
+
+1. **只在训练前计算一次奖励。** 对每个药对独立枚举所有有序 BRICS 配对，包括奖励模型训练库外的候选。用真实标签的对数概率减去 Train 对数先验和 0.05，按药对与候选顺序在设备内存缓存 15,283,488 个标量。重评不生成训练目标。
+2. **每轮全量监督。** 每个药对从空集给全部候选打分，先在药对内平均 Huber 损失，再对药对等权平均。没有探索、经验回放或目标网络。`--batch-size 8` 控制每次更新的药对数。`--block-size 8192` 限制每块展开的候选数，显存紧张时可调小，分块累积梯度后每批只更新一次。
+3. **选模与解释。** 最高 Q 值不大于 0 时使用 Train 先验，否则只用最高分模式预测。按 Val 整体 ACC 选出首个最佳权重。沿用 /1 的验证输出，`history.csv` 记录训练损失、贪心收益、候选数与更新次数。训练结束后用最佳权重重新评估训练集，写入 `train_metrics.json`。`patterns.jsonl` 的 `candidate_count` 记录各药对的候选数量。
+
+`$RUN` 是 /4 输出目录，`$SINGLE_RUN` 是 /3 单模式组第 34 轮最佳权重所在目录。最后一条命令只读两次运行的 Val 输出，检查来源和药对顺序，按全部、1～8、9～272、超过 272 条候选分组，报告纠错数、改错数和 ACC 差值。272 来自 /3 每轮最多试选 8 条、共 34 轮。单元测试使用 `python -m unittest discover -s tests -p test_full_q.py`。
+
 ## /3 每个药对最多选择三条模式
 
 沿用 /2 的 Double DQN 和冻结奖励模型。`--max-patterns 3` 限制每个药对最终选入的模式数。`--samples 8` 仍控制每一步并行试选多少个动作。首步可 STOP，空集按 Train 先验预测。主路径选满三条就结束，回放时任何分支试选到第三条都只用即时奖励更新 Q 值。
